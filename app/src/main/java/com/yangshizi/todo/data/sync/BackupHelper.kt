@@ -1,36 +1,26 @@
 package com.yangshizi.todo.data.sync
 
-import android.net.Uri
 import android.util.Log
 import com.yangshizi.todo.data.database.PomodoroLogEntity
 import com.yangshizi.todo.data.database.TaskEntity
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 object BackupHelper {
     private const val TAG = "BackupHelper"
+    const val CURRENT_BACKUP_VERSION = 1
     private const val MAX_IMPORTED_LOG_MINUTES = 24 * 60L
     private const val MIN_VALID_TIMESTAMP_MS = 946684800000L // 2000-01-01
     private const val MAX_VALID_TIMESTAMP_MS = 4102444799000L // 2099-12-31
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val cloudTransport = BackupCloudTransport()
 
-    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-    private val TEXT_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
 
     // Serialize database lists to JSON string
     fun serializeData(tasks: List<TaskEntity>, logs: List<PomodoroLogEntity>): String {
         try {
-            val root = JSONObject()
+            val root = JSONObject().put("version", CURRENT_BACKUP_VERSION)
             
             val tasksArray = JSONArray()
             tasks.forEach { task ->
@@ -47,7 +37,6 @@ object BackupHelper {
                     put("workDurationMin", task.workDurationMin ?: JSONObject.NULL)
                     put("breakDurationMin", task.breakDurationMin ?: JSONObject.NULL)
                     put("longBreakDurationMin", task.longBreakDurationMin ?: JSONObject.NULL)
-                    put("calendarEventId", task.calendarEventId ?: JSONObject.NULL)
                     put("lastUpdated", task.lastUpdated)
                 }
                 tasksArray.put(jt)
@@ -76,8 +65,123 @@ object BackupHelper {
         }
     }
 
-    // Deserialize JSON string back to lists of entities
-    fun deserializeData(jsonString: String): Pair<List<TaskEntity>, List<PomodoroLogEntity>>? {
+    data class RestoreValidation(
+        val data: Pair<List<TaskEntity>, List<PomodoroLogEntity>>? = null,
+        val error: String? = null
+    ) {
+        val isValid: Boolean get() = data != null
+    }
+
+    /** Safe entry point used by existing destructive restore callers. No record is silently skipped. */
+    fun deserializeData(jsonString: String): Pair<List<TaskEntity>, List<PomodoroLogEntity>>? =
+        validateForRestore(jsonString).data
+
+    /** UI/VM callers can inspect the error and counts before asking the repository to replace data. */
+    fun validateForRestore(jsonString: String): RestoreValidation {
+        return try {
+            require(jsonString.length <= BackupCloudTransport.MAX_BACKUP_BYTES &&
+                jsonString.toByteArray(Charsets.UTF_8).size <= BackupCloudTransport.MAX_BACKUP_BYTES) {
+                "Backup exceeds size limit"
+            }
+            require(BackupJsonSyntax.isCompleteJson(jsonString)) { "Incomplete or invalid JSON" }
+            val root = JSONObject(jsonString)
+            val versioned = root.has("version")
+            if (versioned) require(root.strictLong("version") == CURRENT_BACKUP_VERSION.toLong()) {
+                "Unsupported backup version"
+            }
+            // Full snapshots only: a missing collection must not erase the other local collection.
+            val tasksArray = root.requiredArray(if (versioned) listOf("tasks") else listOf("tasks", "taskList", "todos"))
+            val logsArray = root.requiredArray(if (versioned) listOf("logs") else listOf("logs", "pomodoroLogs", "history", "records", "focusLogs"))
+            val tasks = (0 until tasksArray.length()).map { index ->
+                val task = tasksArray.optJSONObject(index) ?: error("Invalid task at index $index")
+                validateTask(task, versioned)
+                val parsed = parseTask(task) ?: error("Invalid task at index $index")
+                if (versioned) parsed.copy(
+                    dueDate = task.strictNullableLong("dueDate"),
+                    lastUpdated = task.strictLong("lastUpdated")
+                ) else parsed
+            }
+            val logs = (0 until logsArray.length()).map { index ->
+                val log = logsArray.optJSONObject(index) ?: error("Invalid log at index $index")
+                validateLog(log, versioned)
+                val parsed = parseLog(log) ?: error("Invalid log at index $index")
+                if (versioned) parsed.copy(timestamp = log.strictLong("timestamp")) else parsed
+            }
+            require(tasks.map { it.id }.filter { it > 0 }.let { it.size == it.toSet().size }) { "Duplicate task IDs" }
+            require(logs.map { it.id }.filter { it > 0 }.let { it.size == it.toSet().size }) { "Duplicate log IDs" }
+            RestoreValidation(tasks to logs)
+        } catch (e: Exception) {
+            RestoreValidation(error = e.message ?: "Invalid backup")
+        }
+    }
+
+    private fun JSONObject.requiredArray(names: List<String>): JSONArray {
+        val present = names.filter(::has)
+        require(present.size == 1) { "Missing or ambiguous ${names.first()} collection" }
+        return opt(present.single()) as? JSONArray ?: error("Invalid ${names.first()} collection")
+    }
+
+    private fun JSONObject.strictLong(name: String): Long {
+        val value = opt(name)
+        require(value is Int || value is Long) { "Invalid integer: $name" }
+        return (value as Number).toLong()
+    }
+
+    private fun JSONObject.strictNullableLong(name: String): Long? =
+        if (isNull(name)) null else strictLong(name)
+
+    private fun validateTask(task: JSONObject, versioned: Boolean) {
+        validateStrings(task, listOf("title", "name", "taskTitle", "description", "note", "remark", "category", "type", "timerMode"))
+        require(listOf("title", "name", "taskTitle").any { task.opt(it) is String }) { "Task title missing" }
+        validateIntegers(task, listOf("id", "taskId"), 0, Int.MAX_VALUE.toLong())
+        validateIntegers(task, listOf("estimatedPomodoros", "estimatePomodoros"), 1, 999)
+        validateIntegers(task, listOf("completedPomodoros", "pomodoros", "finishedPomodoros"), 0, 999_999)
+        validateIntegers(task, listOf("workDurationMin", "breakDurationMin", "longBreakDurationMin"), 1, Int.MAX_VALUE.toLong(), nullable = true)
+        listOf("isCompleted", "completed").filter(task::has).forEach {
+            require(task.opt(it) is Boolean) { "Invalid boolean: $it" }
+        }
+        if (task.has("timerMode")) require(task.opt("timerMode") in listOf("countdown", "countup")) { "Invalid timer mode" }
+        listOf("dueDate", "deadline", "lastUpdated", "updatedAt").filter(task::has).forEach {
+            if (!task.isNull(it)) require(normalizeTimestamp(task.strictLong(it)) != null) { "Invalid timestamp: $it" }
+        }
+        if (versioned) {
+            require(listOf("id", "title", "description", "isCompleted", "category", "dueDate", "estimatedPomodoros", "completedPomodoros", "timerMode", "workDurationMin", "breakDurationMin", "longBreakDurationMin", "lastUpdated").all(task::has)) { "Incomplete versioned task" }
+            require(task.strictLong("lastUpdated") in MIN_VALID_TIMESTAMP_MS..MAX_VALID_TIMESTAMP_MS)
+            task.strictNullableLong("dueDate")?.let { require(it in MIN_VALID_TIMESTAMP_MS..MAX_VALID_TIMESTAMP_MS) }
+        }
+        // calendarEventId is intentionally ignored, even in legacy input: IDs belong to one device.
+    }
+
+    private fun validateLog(log: JSONObject, versioned: Boolean) {
+        validateStrings(log, listOf("taskTitle", "title", "taskName", "name", "category", "type", "tag"))
+        require(listOf("taskTitle", "title", "taskName", "name").any { log.opt(it) is String }) { "Log title missing" }
+        validateIntegers(log, listOf("id", "logId"), 0, Int.MAX_VALUE.toLong())
+        validateIntegers(log, listOf("taskId"), 1, Int.MAX_VALUE.toLong(), nullable = true)
+        val durationNames = listOf("durationMinutes", "minutes", "focusMinutes", "elapsedMinutes", "workMinutes", "durationSeconds", "seconds", "elapsedSeconds", "durationMillis", "milliseconds", "elapsedMillis", "duration", "elapsed", "length")
+        require(durationNames.any(log::has)) { "Log duration missing" }
+        validateIntegers(log, durationNames, 1, Long.MAX_VALUE)
+        val duration = readDurationMinutes(log)
+        require(duration != null) { "Invalid log duration" }
+        require(readTimestamp(log) != null) { "Invalid log timestamp" }
+        if (versioned) {
+            require(listOf("id", "taskId", "taskTitle", "timestamp", "durationMinutes", "category").all(log::has)) { "Incomplete versioned log" }
+            require(log.strictLong("timestamp") in MIN_VALID_TIMESTAMP_MS..MAX_VALID_TIMESTAMP_MS)
+            require(log.strictLong("durationMinutes") in 1..MAX_IMPORTED_LOG_MINUTES)
+        }
+    }
+
+    private fun validateStrings(obj: JSONObject, names: List<String>) {
+        names.filter(obj::has).forEach { require(obj.opt(it) is String) { "Invalid string: $it" } }
+    }
+
+    private fun validateIntegers(obj: JSONObject, names: List<String>, min: Long, max: Long, nullable: Boolean = false) {
+        names.filter(obj::has).forEach { name ->
+            if (!(nullable && obj.isNull(name))) require(obj.strictLong(name) in min..max) { "Out of range: $name" }
+        }
+    }
+
+    /** Tolerant, non-destructive legacy migration only. Never use to authorize replace-all restore. */
+    fun normalizeLegacyData(jsonString: String): Pair<List<TaskEntity>, List<PomodoroLogEntity>>? {
         try {
             val trimmed = jsonString.trim()
             val root = if (trimmed.startsWith("[")) {
@@ -133,7 +237,7 @@ object BackupHelper {
                 workDurationMin = jt.intOrNull("workDurationMin")?.takeIf { it > 0 },
                 breakDurationMin = jt.intOrNull("breakDurationMin")?.takeIf { it > 0 },
                 longBreakDurationMin = jt.intOrNull("longBreakDurationMin")?.takeIf { it > 0 },
-                calendarEventId = jt.longOrNull("calendarEventId")?.takeIf { it > 0 },
+                calendarEventId = null,
                 lastUpdated = jt.longOrNull("lastUpdated", "updatedAt")
                     ?.let(::normalizeTimestamp)
                     ?: System.currentTimeMillis()
@@ -234,10 +338,8 @@ object BackupHelper {
     private fun JSONObject.cleanStringOrNull(vararg names: String): String? {
         for (name in names) {
             if (!has(name) || isNull(name)) continue
-            val raw = opt(name)?.toString()?.trim().orEmpty()
-            if (raw.isNotBlank() && raw != "null" && raw != "undefined") {
-                return raw.take(80)
-            }
+            val raw = opt(name)
+            if (raw is String) return raw
         }
         return null
     }
@@ -261,132 +363,15 @@ object BackupHelper {
 
     private fun ceilDiv(value: Long, divisor: Long): Long {
         if (value <= 0L) return 0L
-        return (value + divisor - 1L) / divisor
+        return value / divisor + if (value % divisor == 0L) 0L else 1L
     }
 
-    // Web Backup Sync: 保存备份文本到公开 JSON/文本存储服务。
-    // jsonblob.com 已被 Cloudflare 拦截(403)，改用多渠道回退链：
-    // paste.c-net.org → paste.rs → jsonblob.com（保留兜底）。
-    suspend fun uploadToCloud(jsonString: String, email: String): String? {
-        return kotlin.runCatching {
-            uploadToPasteCNet(jsonString)
-                ?: uploadToPasteRs(jsonString)
-                ?: uploadToJsonblob(jsonString)
-        }.getOrElse {
-            Log.e(TAG, "Network exception during upload to cloud", it)
-            null
-        }
-    }
+    /** Uploads only validated snapshots; email is retained for source compatibility, never transmitted. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun uploadToCloud(jsonString: String, email: String): String? =
+        cloudTransport.upload(jsonString) { validateForRestore(it).isValid }
 
-    /** paste.c-net.org：POST 原文，响应体直接返回取回 URL */
-    private fun uploadToPasteCNet(jsonString: String): String? {
-        return kotlin.runCatching {
-            val request = Request.Builder()
-                .url("https://paste.c-net.org/")
-                .post(jsonString.toRequestBody(TEXT_MEDIA_TYPE))
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "paste.c-net upload failed: HTTP ${response.code}")
-                    return@runCatching null
-                }
-                val url = response.body?.string()?.trim()
-                extractBackupCode(url)
-            }
-        }.getOrElse {
-            Log.w(TAG, "paste.c-net upload exception", it)
-            null
-        }
-    }
-
-    /** paste.rs：POST 原文，响应体返回取回 URL */
-    private fun uploadToPasteRs(jsonString: String): String? {
-        return kotlin.runCatching {
-            val request = Request.Builder()
-                .url("https://paste.rs/")
-                .post(jsonString.toRequestBody(TEXT_MEDIA_TYPE))
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "paste.rs upload failed: HTTP ${response.code}")
-                    return@runCatching null
-                }
-                val url = response.body?.string()?.trim()
-                extractBackupCode(url)
-            }
-        }.getOrElse {
-            Log.w(TAG, "paste.rs upload exception", it)
-            null
-        }
-    }
-
-    /** jsonblob.com（旧渠道兜底）：POST 取 Location 头 */
-    private fun uploadToJsonblob(jsonString: String): String? {
-        return kotlin.runCatching {
-            val requestBody = jsonString.toRequestBody(JSON_MEDIA_TYPE)
-            val request = Request.Builder()
-                .url("https://jsonblob.com/api/jsonBlob")
-                .post(requestBody)
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val locationHeader = response.header("Location") ?: response.header("location")
-                    extractBackupCode(locationHeader)
-                } else {
-                    Log.w(TAG, "jsonblob upload failed: HTTP ${response.code}")
-                    null
-                }
-            }
-        }.getOrElse {
-            Log.w(TAG, "jsonblob upload exception", it)
-            null
-        }
-    }
-
-    /** 从返回的 URL / Location 头提取末段作为备份码 */
-    private fun extractBackupCode(url: String?): String? {
-        val trimmed = url?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        val code = Uri.parse(trimmed).lastPathSegment
-        return code?.takeIf { it.isNotBlank() }
-    }
-
-    // Web Restore Sync: 用备份码拉取云端备份。
-    // 兼容三种输入：完整 URL / 新渠道短码 / 旧 jsonblob 短码。
-    suspend fun downloadFromCloud(blobId: String): String? {
-        return kotlin.runCatching {
-            val code = blobId.trim()
-            if (code.isEmpty()) return@runCatching null
-
-            // 完整 URL：识别主机后直接取回；未知主机也直接尝试
-            if (code.startsWith("http://") || code.startsWith("https://")) {
-                fetchText(code)
-            } else {
-                fetchText("https://paste.c-net.org/$code")
-                    ?: fetchText("https://paste.rs/$code")
-                    ?: fetchText("https://jsonblob.com/api/jsonBlob/$code")
-            }
-        }.getOrElse {
-            Log.e(TAG, "Network exception during restore from cloud", it)
-            null
-        }
-    }
-
-    private fun fetchText(url: String): String? {
-        return kotlin.runCatching {
-            val request = Request.Builder().url(url).get().build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string()
-                    if (body.isNullOrBlank()) null else body
-                } else {
-                    Log.w(TAG, "fetch failed $url: HTTP ${response.code}")
-                    null
-                }
-            }
-        }.getOrElse {
-            Log.w(TAG, "fetch exception $url", it)
-            null
-        }
-    }
+    /** Bare codes are ambiguous across providers and intentionally no longer accepted. */
+    suspend fun downloadFromCloud(blobId: String): String? =
+        cloudTransport.download(blobId) { validateForRestore(it).isValid }
 }

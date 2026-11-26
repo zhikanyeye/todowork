@@ -27,6 +27,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.yangshizi.todo.MainActivity
 import com.yangshizi.todo.R
+import com.yangshizi.todo.data.timer.FocusSessionStore
 
 /**
  * 增强型专注计时前台服务 —— 第三层防护
@@ -219,6 +220,7 @@ class FocusTimerService : Service() {
 
             // Our app is in foreground — hide overlay, all good
             if (topPackage == packageName) {
+                whitelistManager.clearWhitelistedAppLaunch()
                 if (lockOverlay.isShowing()) {
                     hideLockOverlay()
                 }
@@ -230,6 +232,9 @@ class FocusTimerService : Service() {
             // Check if the foreground app is whitelisted
             if (topPackage != null && whitelistManager.isWhitelisted(topPackage)) {
                 // Whitelisted app is running — hide overlay, let user use it
+                if (whitelistManager.isActiveWhitelistedApp(topPackage)) {
+                    prefs.edit().putLong("active_whitelisted_since", System.currentTimeMillis()).apply()
+                }
                 if (lockOverlay.isShowing()) {
                     hideLockOverlay()
                 }
@@ -251,6 +256,12 @@ class FocusTimerService : Service() {
             // 查不到前台包（音量条/系统弹窗/权限丢失等）：视为未知状态。
             // 只把主界面拉回，不弹浮层、不响警报，避免误触。
             if (topPackage == null) {
+                if (whitelistManager.isInWhitelistedLaunchGrace()) {
+                    if (lockOverlay.isShowing()) hideLockOverlay()
+                    resetViolationState()
+                    handler.postDelayed(this, 400)
+                    return
+                }
                 consecutiveNullTopPolls++
                 if (consecutiveNullTopPolls >= violationThreshold) {
                     bringMainToFront()
@@ -285,17 +296,11 @@ class FocusTimerService : Service() {
     // Self-healing check runnable
     private val selfHealRunnable = object : Runnable {
         override fun run() {
-            if (isStrictGuardActive) {
-                // Ensure foreground service is still running
-                ensureForeground()
-                // Check if accessibility service is still enabled
-                checkAccessibilityService()
-                // 互拉：配对保活服务若被杀，重新拉起
-                if (!InnerService.isRunning) {
-                    InnerService.start(this@FocusTimerService)
-                }
-            }
-            handler.postDelayed(this, 5000) // Every 5 seconds
+            if (!isStrictGuardActive || !shouldStrictGuard()) return
+            ensureForeground()
+            checkAccessibilityService()
+            if (!InnerService.isRunning) InnerService.start(this@FocusTimerService)
+            handler.postDelayed(this, 5000)
         }
     }
 
@@ -317,6 +322,7 @@ class FocusTimerService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                prefs.edit().putBoolean("strict_focus_active", false).apply()
                 releaseWakeLock()
                 stopStrictGuardLoop()
                 InnerService.stop(this)
@@ -337,7 +343,9 @@ class FocusTimerService : Service() {
             }
             else -> {
                 acquireWakeLock()
-                val strictGuard = intent?.getBooleanExtra(EXTRA_STRICT_GUARD, false) == true || shouldStrictGuard()
+                val requestedStrict = intent?.getBooleanExtra(EXTRA_STRICT_GUARD, false) == true
+                val persistedSession = com.yangshizi.todo.data.timer.FocusSessionStore.isRunningWork(this)
+                val strictGuard = requestedStrict && persistedSession || (!requestedStrict && persistedSession && shouldStrictGuard())
                 if (strictGuard) {
                     isStrictGuardActive = true
                     startStrictGuardLoop()
@@ -345,8 +353,14 @@ class FocusTimerService : Service() {
                     // 启动配对保活服务（双前台服务互拉）
                     InnerService.start(this)
                 } else {
+                    prefs.edit().putBoolean("strict_focus_active", false).apply()
+                    releaseWakeLock()
                     stopStrictGuardLoop()
                     InnerService.stop(this)
+                    if (intent == null) {
+                        stopForegroundCompat()
+                        stopSelf(startId)
+                    }
                 }
             }
         }
@@ -473,7 +487,10 @@ class FocusTimerService : Service() {
 
     private fun stopStrictGuardLoop() {
         handler.removeCallbacks(strictGuardRunnable)
+        handler.removeCallbacks(selfHealRunnable)
         isStrictGuardActive = false
+        resetViolationState()
+        whitelistManager.clearWhitelistedAppLaunch()
         hideLockOverlay()
         InnerService.stop(this)
     }
@@ -488,9 +505,9 @@ class FocusTimerService : Service() {
     private fun isOurAppForeground(): Boolean {
         val topPackage = getTopPackageFromUsageStats()
         if (topPackage != null) {
-            return topPackage == packageName
+            return topPackage == packageName || whitelistManager.isActiveWhitelistedApp(topPackage)
         }
-        return prefs.getBoolean("activity_visible", false)
+        return prefs.getBoolean("activity_visible", false) || whitelistManager.isInWhitelistedLaunchGrace()
     }
 
     /**
@@ -666,9 +683,13 @@ class FocusTimerService : Service() {
         if (remaining > 0) {
             recordExit(this)
             prefs.edit().putBoolean("strict_focus_active", false).apply()
-            sendBroadcast(Intent(ACTION_FOCUS_ABANDONED).apply { setPackage(packageName) })
+            FocusSessionStore.save(this, null)
+            releaseWakeLock()
+            handler.removeCallbacksAndMessages(null)
             stopStrictGuardLoop()
+            InnerService.stop(this)
             stopForegroundCompat()
+            sendBroadcast(Intent(ACTION_FOCUS_ABANDONED).apply { setPackage(packageName) })
             stopSelf()
         } else {
             // No more exits allowed today

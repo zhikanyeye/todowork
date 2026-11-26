@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -77,6 +78,7 @@ fun PomodoroScreen(
     val customMusicList by viewModel.customMusicList.collectAsStateWithLifecycle()
     val showResetConfirm by viewModel.showResetConfirm.collectAsStateWithLifecycle()
     val isCountUpMode by viewModel.isCountUpMode.collectAsStateWithLifecycle()
+    val focusQuote by viewModel.focusQuote.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val scrollState = rememberScrollState()
@@ -89,6 +91,7 @@ fun PomodoroScreen(
     LaunchedEffect(immersiveFocusEnabled) {
         if (immersiveFocusEnabled) {
             immersiveControlsVisible = false
+            viewModel.startQuoteRotation()
         }
     }
 
@@ -133,21 +136,23 @@ fun PomodoroScreen(
 
         // 2. Immersive Focus Overlay when enabled
         if (immersiveFocusEnabled) {
-            val baseDensity = LocalDensity.current
-            CompositionLocalProvider(
-                LocalDensity provides Density(baseDensity.density, fontScale = 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.32f), Color.Black.copy(alpha = 0.08f),
+                                Color.Black.copy(alpha = 0.36f), Color.Black.copy(alpha = 0.66f))
+                        )
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        immersiveControlsVisible = !immersiveControlsVisible
+                    }
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.46f))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            immersiveControlsVisible = !immersiveControlsVisible
-                        }
-                ) {
                     // 当前时钟（顶部）
                     val currentTime = remember { mutableStateOf("") }
                     LaunchedEffect(Unit) {
@@ -235,36 +240,69 @@ fun PomodoroScreen(
                         }
                     }
 
-                    // 励志格言（底部）
-                    val mottos = remember {
-                        listOf(
-                            "保持心流，世界尽在掌握",
-                            "每一步都在靠近目标",
-                            "此刻专注，未来可期",
-                            "心无旁貣，方能远行",
-                            "静水流深，厚积薄发",
-                            "不积跬步，无以至千里",
-                            "专注当下，成就非凡",
-                            "心流所至，事半功倍"
-                        )
-                    }
-                    val mottoIndex = remember {
-                        mutableStateOf((System.currentTimeMillis() / 60000 % mottos.size).toInt())
-                    }
-                    LaunchedEffect(Unit) {
-                        while (true) {
-                            delay(30000)
-                            mottoIndex.value = (mottoIndex.value + 1) % mottos.size
-                        }
-                    }
-                    Text(
-                        text = mottos[mottoIndex.value],
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.5f),
+                    // 一言：30 秒轮转，网络不可用时自动使用缓存与本地语句
+                    AnimatedContent(
+                        targetState = focusQuote,
+                        transitionSpec = { fadeIn(tween(650)) togetherWith fadeOut(tween(450)) },
+                        label = "focusQuote",
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(bottom = 80.dp)
-                    )
+                            .padding(start = 32.dp, end = 32.dp, bottom = 178.dp)
+                    ) { quote ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { viewModel.nextQuote() }
+                        ) {
+                            Text(
+                                text = "“ ${quote.text} ”",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Light,
+                                color = Color.White.copy(alpha = 0.88f),
+                                textAlign = TextAlign.Center,
+                                lineHeight = 26.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val attribution = listOf(quote.author, quote.source)
+                                .filter { it.isNotBlank() }.joinToString(" · ")
+                            if (attribution.isNotBlank()) {
+                                Text(
+                                    text = attribution,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.50f),
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 白名单：克制、常驻的玻璃质感入口，不挤压计时与控制区
+                    Surface(
+                        onClick = { showWhitelistLauncher = true },
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.13f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 68.dp, end = 20.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.GridView,
+                                contentDescription = "打开白名单应用",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text("白名单", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
 
                     AnimatedVisibility(
                         visible = immersiveControlsVisible,
@@ -446,9 +484,7 @@ fun PomodoroScreen(
                         }
                     }
                 }
-            }
         } else {
-            // 3. Normal view flow wrapping layout on top of Wallpaper opacity
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -456,7 +492,23 @@ fun PomodoroScreen(
                     .verticalScroll(scrollState)
                     .padding(16.dp)
             ) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp)) {
+                    Text(
+                        "专注时刻",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        "此刻只做一件事，让时间慢慢沉淀",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
 
                 // State indicator badge and immersive switcher Row
                 Row(
@@ -498,38 +550,7 @@ fun PomodoroScreen(
                         }
                     }
 
-                    // 正向/倒计时模式切换（仅非运行、非休息时可用）
-                    // 选中任务时同步更新任务配置，自由专注时仅切换全局模式
-                    if (!isRunning && !isBreak) {
-                        FilterChip(
-                            selected = isCountUpMode,
-                            onClick = { viewModel.toggleTimerMode() },
-                            label = {
-                                Text(
-                                    if (isCountUpMode) "正向计时" else "倒计时",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (isCountUpMode) Icons.AutoMirrored.Filled.TrendingUp else Icons.Default.Timer,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = progressColor.copy(alpha = 0.15f),
-                                selectedLabelColor = progressColor,
-                                selectedLeadingIconColor = progressColor
-                            ),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isCountUpMode) progressColor.copy(alpha = 0.3f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                            ),
-                            modifier = Modifier.height(30.dp)
-                        )
-                    }
+                    // 正向/倒计时切换归入下方计时卡，顶部保留最重要的沉浸入口
 
                     // ENTER IMMERSIVE FOCUS MODE
                     Button(
@@ -560,13 +581,44 @@ fun PomodoroScreen(
                         )
                     ),
                     modifier = Modifier
-                        .wrapContentSize()
-                        .padding(bottom = 14.dp)
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(16.dp)
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "本次节奏",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (!isRunning && !isBreak) {
+                                FilterChip(
+                                    selected = isCountUpMode,
+                                    onClick = { viewModel.toggleTimerMode() },
+                                    label = { Text(if (isCountUpMode) "正向计时" else "倒计时", fontSize = 11.sp) },
+                                    leadingIcon = {
+                                        Icon(if (isCountUpMode) Icons.AutoMirrored.Filled.TrendingUp else Icons.Default.Timer,
+                                            contentDescription = null, modifier = Modifier.size(15.dp))
+                                    },
+                                    modifier = Modifier.height(32.dp)
+                                )
+                            } else {
+                                Text(
+                                    if (isBreak) "张弛有度" else "保持心流",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = progressColor
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -638,7 +690,7 @@ fun PomodoroScreen(
                             IconButton(
                                 onClick = { viewModel.requestReset() },
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(48.dp)
                                     .shadow(1.dp, CircleShape)
                                     .background(MaterialTheme.colorScheme.surface, CircleShape)
                                     .testTag("reset_timer_button")
@@ -684,7 +736,7 @@ fun PomodoroScreen(
                                     else viewModel.earlyFinishSession()
                                 },
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(48.dp)
                                     .shadow(1.dp, CircleShape)
                                     .background(MaterialTheme.colorScheme.surface, CircleShape)
                                     .testTag("skip_timer_button")
@@ -772,7 +824,7 @@ fun PomodoroScreen(
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                     ) {
                         if (hasActiveSound) {
                             SuggestionChip(
@@ -852,7 +904,7 @@ fun PomodoroScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .clickable(enabled = !isRunning) {
                                     viewModel.selectTask(null)
                                     showTaskSelector = false
                                 }
@@ -865,40 +917,45 @@ fun PomodoroScreen(
                             )
                         }
 
-                        activeTasks.forEach { task ->
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (selectedTask?.id == task.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                                ),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
+                        androidx.compose.foundation.lazy.LazyColumn(
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(activeTasks.size, key = { activeTasks[it].id }) { index ->
+                                val task = activeTasks[index]
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (selectedTask?.id == task.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().clickable(enabled = !isRunning) {
                                         viewModel.selectTask(task)
                                         showTaskSelector = false
                                     }
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(12.dp)
                                 ) {
-                                    Text(
-                                        text = "[${task.category}] ${task.title}",
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    // 计时模式标识
-                                    Text(
-                                        text = if (task.timerMode == "countup") "正向" else "倒计时",
-                                        fontSize = 9.sp,
-                                        color = if (task.timerMode == "countup") CountUpBlue else CountdownPurple,
-                                        modifier = Modifier.padding(end = 6.dp)
-                                    )
-                                    Text(
-                                        text = "🍅 ${task.completedPomodoros}/${task.estimatedPomodoros}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(14.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = task.title,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${task.category} · ${if (task.timerMode == "countup") "正向计时" else "${task.workDurationMin ?: viewModel.workDurationMinutes.value} 分钟"}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Text(
+                                            text = "🍅 ${task.completedPomodoros}/${task.estimatedPomodoros}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -991,95 +1048,129 @@ fun PomodoroScreen(
     }
 }
 
-/** 严格模式白名单应用启动器：图标网格 + 点击直接启动 */
+/** 白名单底部面板：大图标、清晰说明、启动不结束本次专注。 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WhitelistLauncherDialog(onDismiss: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val whitelistManager = remember {
-        com.yangshizi.todo.service.WhitelistManager.getInstance(context)
-    }
-    val apps = remember { whitelistManager.getUserWhitelistApps() }
+    val whitelistManager = remember { com.yangshizi.todo.service.WhitelistManager.getInstance(context) }
+    var apps by remember { mutableStateOf(whitelistManager.getUserWhitelistApps()) }
+    var launchError by remember { mutableStateOf<String?>(null) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    AlertDialog(
+    LaunchedEffect(Unit) { apps = whitelistManager.getUserWhitelistApps() }
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("白名单应用") },
-        text = {
-            if (apps.isEmpty()) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(120.dp)
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        dragHandle = { BottomSheetDefaults.DragHandle() }
+    ) {
+        Column(modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 28.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
                 ) {
+                    Icon(
+                        Icons.Default.GridView, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(10.dp).size(24.dp)
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                Column {
+                    Text("白名单应用", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     Text(
-                        "没有白名单应用，请在「系统」页添加",
-                        style = MaterialTheme.typography.bodyMedium,
+                        "放心使用，专注计时不会中断",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+
+            if (apps.isEmpty()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp)
+                ) {
+                    Icon(Icons.Default.AppBlocking, contentDescription = null, modifier = Modifier.size(40.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(12.dp))
+                    Text("还没有添加白名单应用", fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text("请在「系统 → 白名单应用管理」中添加",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             } else {
                 androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
                     columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(3),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(apps.size) { index ->
+                    items(apps.size, key = { apps[it].packageName }) { index ->
                         val app = apps[index]
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    runCatching {
-                                        val intent = context.packageManager
-                                            .getLaunchIntentForPackage(app.packageName)
-                                        intent?.addFlags(
-                                            android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
-                                                android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-                                        )
-                                        context.startActivity(intent)
-                                        onDismiss()
-                                    }
+                        Surface(
+                            onClick = {
+                                val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                                if (launchIntent == null) {
+                                    launchError = "无法打开 ${app.appName}，请检查应用是否可用"
+                                } else if (whitelistManager.markWhitelistedAppLaunch(app.packageName)) {
+                                    launchIntent.addFlags(
+                                        android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                                    )
+                                    runCatching { context.startActivity(launchIntent) }
+                                        .onSuccess { onDismiss() }
+                                        .onFailure {
+                                            whitelistManager.clearWhitelistedAppLaunch()
+                                            launchError = "打开 ${app.appName} 失败，请稍后重试"
+                                        }
+                                } else {
+                                    launchError = "${app.appName} 已不在白名单中"
                                 }
-                                .padding(8.dp)
+                            },
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
                         ) {
-                            val icon = remember(app.packageName) {
-                                runCatching {
-                                    context.packageManager.getApplicationIcon(app.packageName)
-                                }.getOrNull()
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 18.dp)
+                            ) {
+                                val icon = remember(app.packageName) {
+                                    runCatching { context.packageManager.getApplicationIcon(app.packageName) }.getOrNull()
+                                }
+                                if (icon != null) {
+                                    Image(bitmap = icon.toBitmap(144).asImageBitmap(),
+                                        contentDescription = null, modifier = Modifier.size(52.dp))
+                                } else {
+                                    Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(52.dp))
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                Text(app.appName, style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (icon != null) {
-                                androidx.compose.foundation.Image(
-                                    bitmap = icon.toBitmap(48).asImageBitmap(),
-                                    contentDescription = app.appName,
-                                    modifier = Modifier.size(40.dp)
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Default.Apps,
-                                    contentDescription = app.appName,
-                                    modifier = Modifier.size(40.dp)
-                                )
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = app.appName,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            launchError?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "仅从本页面启动的白名单应用会被放行。回到洋柿子ToDo后，保护将自动恢复。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
-    )
+    }
 }
 
 // Custom Geometric Bar chart to plot completed work focus logs

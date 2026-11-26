@@ -104,7 +104,7 @@ app/src/main/java/com/yangshizi/todo/
 
 ### 环境要求
 - Android Studio（Hedgehog 及以上）
-- JDK 17+
+- JDK 21（与 CI 一致；使用仓库中的 Gradle Wrapper）
 - Android SDK 36，minSdk 24（Android 7.0 及以上设备可安装）
 
 ### 本地运行
@@ -122,9 +122,20 @@ export KEY_PASSWORD=同上
 ./gradlew :app:assembleRelease
 ```
 
-推送到 `main` 分支后，CI 会自动构建签名 Release APK，命名为
-**`洋柿子ToDo-v{versionName}.apk`** 并发布到 GitHub Releases。
-应用内的更新检测正是读取 Releases 最新版本。
+### CI 验证与正式发布
+
+- 分支 push、Pull Request 和手动运行只执行 `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`，上传 Debug APK 与验证报告；不会读取发布签名密钥或发布 Release。所有构建使用 JDK 21 和 `./gradlew`。
+- 在 GitHub 配置 `release` Environment，只允许受保护的 `v*` tags，建议启用人工审批。将 `UPLOAD_KEYSTORE_BASE64`、`STORE_PASSWORD`、`KEY_PASSWORD` 放在该 Environment 的 secrets 中；签名 alias 保持现有 `upload`。通过仓库 ruleset 禁止发布 tag 被强推、移动或删除。
+- 发布前由维护者更新 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`：tag 必须严格为 `vMAJOR.MINOR.PATCH`，与 `versionName` 完全一致，不允许前导零、预发布或 build metadata；版本号高于已发布的最高正式版本，且 `versionCode` 严格递增。
+- 完成分支验证与代码审查后，对要发布的提交创建全新的 tag 并推送，例如当前版本为 `1.1.0` 时：
+  ```bash
+  git tag v1.1.0
+  git push origin v1.1.0
+  ```
+  只有 tag push 会进入发布 job，且必须先通过 Debug 测试、lint 和构建。普通分支或手动运行不会发布。
+- CI 使用上一正式 Release 的 `version-metadata.json` 校验 `versionCode`；历史 Release 没有该附件时，读取其 tag 对应的 `app/build.gradle.kts`。历史信息无法验证时直接失败，不猜测、不跳过；首次正式发布只要求合法的正整数版本码。
+- 正式附件使用 ASCII 文件名 **`YangshiziToDo-v{versionName}.apk`**，同时附带 `version-metadata.json`（schemaVersion、tag、versionName、versionCode、commit）。Release 标题仍为 **洋柿子ToDo v{versionName}**。CI 会校验构建输出的版本信息，并且不会创建或移动 tag、覆盖已有 Release 或附件。已发布的 tag 不应重跑发布；后续修正使用新的版本与 tag。
+- 应用内更新检测遍历 GitHub Releases，只选择有效稳定 tag 的最高 SemVer，不依赖发布时间或 `latest` 标记；忽略 draft、prerelease 和 debug/unsigned APK，只信任当前仓库的 HTTPS 发布链接。通用 APK 优先，无法兼容所有设备的 ABI 分包不作为自动下载目标；没有可信 APK 时仍可打开该版本发布页。
 
 ---
 
@@ -148,7 +159,7 @@ export KEY_PASSWORD=同上
 ## 📦 下载
 
 前往 [**Releases**](https://github.com/zhikanyeye/todowork/releases/latest) 下载最新版
-**洋柿子ToDo-vX.Y.Z.apk**。
+**YangshiziToDo-vX.Y.Z.apk**。
 
 每次发布新版本后，旧版本应用会在启动时收到更新提醒。
 

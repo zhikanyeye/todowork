@@ -30,6 +30,8 @@ class WhitelistManager private constructor(private val context: Context) {
         private const val PREF_NAME = "pomodoro_settings"
         private const val KEY_WHITELIST = "app_whitelist_json"
         private const val KEY_WHITELIST_VERSION = "whitelist_version"
+        private const val KEY_ACTIVE_EXTERNAL_PACKAGE = "active_whitelisted_package"
+        private const val KEY_ACTIVE_EXTERNAL_SINCE = "active_whitelisted_since"
         private const val CURRENT_VERSION = 2
 
         // 系统必需白名单 —— 这些包始终放行，不可删除
@@ -73,6 +75,37 @@ class WhitelistManager private constructor(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     private val executor = Executors.newSingleThreadExecutor()
+
+    /** 登记一次从专注页主动启动白名单应用的操作，让各保护层采用同一判定。 */
+    fun markWhitelistedAppLaunch(packageName: String): Boolean {
+        if (!isWhitelisted(packageName)) return false
+        prefs.edit()
+            .putString(KEY_ACTIVE_EXTERNAL_PACKAGE, packageName)
+            .putLong(KEY_ACTIVE_EXTERNAL_SINCE, System.currentTimeMillis())
+            .apply()
+        return true
+    }
+
+    fun clearWhitelistedAppLaunch() {
+        prefs.edit()
+            .remove(KEY_ACTIVE_EXTERNAL_PACKAGE)
+            .remove(KEY_ACTIVE_EXTERNAL_SINCE)
+            .apply()
+    }
+
+    fun isActiveWhitelistedApp(packageName: String?): Boolean {
+        if (packageName.isNullOrBlank()) return false
+        return packageName == prefs.getString(KEY_ACTIVE_EXTERNAL_PACKAGE, null)
+    }
+
+    /**
+     * UsageStats 查不到前台包时，仅在启动后的短时间内按目标包兜底；
+     * 超过窗口后恢复保守策略，避免权限缺失时永久绕过严格模式。
+     */
+    fun isInWhitelistedLaunchGrace(): Boolean {
+        val launchedAt = prefs.getLong(KEY_ACTIVE_EXTERNAL_SINCE, 0L)
+        return launchedAt > 0L && System.currentTimeMillis() - launchedAt in 0..15_000L
+    }
 
     /**
      * 获取白名单中的所有包名（包括系统必需）
@@ -150,6 +183,7 @@ class WhitelistManager private constructor(private val context: Context) {
     fun removeFromWhitelist(packageName: String) {
         val current = getUserWhitelistApps().toMutableList()
         current.removeAll { it.packageName == packageName }
+        if (isActiveWhitelistedApp(packageName)) clearWhitelistedAppLaunch()
         saveWhitelist(current)
     }
 

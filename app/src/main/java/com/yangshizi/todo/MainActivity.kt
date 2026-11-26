@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
     // 严格模式警报：延迟触发（音量条等瞬时窗口不再误报）+ 回页立即静音
     private val warningHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var pendingWarningRunnable: Runnable? = null
+    private var warningGeneration = 0L
 
     // 回页缓冲倒计时（秒）：0 表示不显示
     private val returnBufferSeconds = mutableIntStateOf(0)
@@ -153,7 +154,8 @@ class MainActivity : ComponentActivity() {
                 viewModel.strictModeEnabled
             ) { running, isBreak, strict -> Triple(running && !isBreak, strict && running && !isBreak, strict) }
                 .collect { (workFocusActive, strictGuardActive, _) ->
-                    if (workFocusActive) startFocusService(strictGuardActive) else stopFocusService()
+                    val persistedWorkSession = com.yangshizi.todo.data.timer.FocusSessionStore.isRunningWork(this@MainActivity)
+                    if (workFocusActive || persistedWorkSession) startFocusService(strictGuardActive || persistedWorkSession) else stopFocusService()
                 }
         }
 
@@ -217,9 +219,11 @@ class MainActivity : ComponentActivity() {
         // 回到前台：取消待发的延迟警报，并立即静音任何残留警报
         pendingWarningRunnable?.let { warningHandler.removeCallbacks(it) }
         pendingWarningRunnable = null
+        warningGeneration++
         if (::viewModel.isInitialized) {
             viewModel.stopStrictWarningAlarm()
         }
+        com.yangshizi.todo.service.WhitelistManager.getInstance(this).clearWhitelistedAppLaunch()
         getSharedPreferences("pomodoro_settings", android.content.Context.MODE_PRIVATE)
             .edit()
             .putBoolean("activity_visible", true)
@@ -245,15 +249,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        warningGeneration++
+        pendingWarningRunnable?.let { warningHandler.removeCallbacks(it) }
+        pendingWarningRunnable = null
         getSharedPreferences("pomodoro_settings", android.content.Context.MODE_PRIVATE)
             .edit()
             .putBoolean("activity_visible", false)
             .apply()
-        if (::viewModel.isInitialized && viewModel.isStrictFocusActive()) {
+        val whitelistLaunch = com.yangshizi.todo.service.WhitelistManager.getInstance(this)
+            .isInWhitelistedLaunchGrace()
+        if (::viewModel.isInitialized && viewModel.isStrictFocusActive() && !whitelistLaunch) {
             // 延迟 600ms 再确认：若期间回到前台（onResume 会取消本任务），
             // 音量条/系统弹窗等瞬时 onPause 不再误响警报
+            pendingWarningRunnable?.let { warningHandler.removeCallbacks(it) }
+            val generation = warningGeneration
             val check = Runnable {
-                if (::viewModel.isInitialized && viewModel.isStrictFocusActive()) {
+                val stillBackground = !getSharedPreferences("pomodoro_settings", android.content.Context.MODE_PRIVATE)
+                    .getBoolean("activity_visible", false)
+                val allowedExternal = com.yangshizi.todo.service.WhitelistManager.getInstance(this)
+                    .isInWhitelistedLaunchGrace()
+                if (generation == warningGeneration && ::viewModel.isInitialized && viewModel.isStrictFocusActive() && stillBackground && !allowedExternal) {
                     viewModel.playStrictWarningAlarm()
                     val relaunch = android.content.Intent(this, MainActivity::class.java).apply {
                         flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -275,7 +290,8 @@ class MainActivity : ComponentActivity() {
         pendingWarningRunnable = null
         unregisterFocusAbandonedReceiver()
         setImmersiveSystemUi(false)
-        stopFocusService()
+        // Activity 重建/进程配置变化不应凭空结束持久化中的计时会话。
+        if (::viewModel.isInitialized && !viewModel.isRunning.value) stopFocusService()
     }
 
     private fun registerFocusAbandonedReceiver() {

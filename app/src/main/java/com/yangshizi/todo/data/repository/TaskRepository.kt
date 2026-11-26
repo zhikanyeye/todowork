@@ -38,6 +38,11 @@ class TaskRepository(private val taskDao: TaskDao) {
         taskDao.clearAllLogs()
     }
 
+    suspend fun completeSession(log: PomodoroLogEntity, dayStart: Long, dayEnd: Long): Int =
+        taskDao.completeSession(log, dayStart, dayEnd)
+
+    suspend fun backupSnapshot() = taskDao.backupSnapshot()
+
     /** 原子化恢复：单事务内清空并重写全部数据，失败整体回滚。 */
     suspend fun replaceAll(tasks: List<TaskEntity>, logs: List<PomodoroLogEntity>) {
         taskDao.replaceAll(tasks, logs)

@@ -2,102 +2,262 @@ name: Android CI Build
 
 on:
   push:
-    branches: [ "main", "master", "develop" ]
+    branches: ['**']
+    tags: ['v*']
   pull_request:
-    branches: [ "main", "master", "develop" ]
-  # Allow manual triggering from GitHub Actions tab
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
-  build:
-    name: Build Android App & Run Tests
+  validate:
+    name: Debug build, unit tests, and lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle wrapper cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+
+      - name: Test release guards without network access
+        run: python3 -I -m unittest discover -s .github/tests -p 'test_*.py'
+
+      - name: Restore public debug keystore
+        run: base64 --decode debug.keystore.base64 > debug.keystore
+
+      - name: Validate debug variant
+        run: bash ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YangshiziToDo-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-validation-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
+          retention-days: 7
+
+  release:
+    name: Validate tag and publish signed release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Configure this environment to allow protected v* tags and require approval.
+    environment: release
+    concurrency:
+      group: android-release-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
-
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v4
+      - name: Checkout tagged commit and version history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: Set up JDK 21
-      uses: actions/setup-java@v4
-      with:
-        java-version: '21'
-        distribution: 'temurin'
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
 
-    - name: Decode Debug Keystore
-      run: |
-        if [ -f "debug.keystore.base64" ]; then
-          echo "Decoding debug.keystore from base64..."
-          base64 -d debug.keystore.base64 > debug.keystore
-        else
-          echo "No debug.keystore.base64 file found, Gradle will fallback."
-        fi
+      - name: Set up Gradle wrapper cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
 
-    - name: Decode Release Keystore (main push only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      env:
-        UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
-      run: |
-        echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-        echo "Release keystore decoded."
+      - name: Validate release version and increasing Android version code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
 
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v4
-      with:
-        gradle-version: '9.3.1'
-        cache-read-only: false
+          def fail(message):
+              raise SystemExit(message)
 
-    - name: Build and Run Unit Tests
-      run: |
-        gradle test
+          def stable_version(tag):
+              match = re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', tag)
+              return tuple(map(int, match.groups())) if match else None
 
-    - name: Build Debug APK
-      run: |
-        gradle assembleDebug
+          def gradle_version(text):
+              # Fail closed if versioning stops using unique literal assignments.
+              text = re.sub(r'/\*.*?\*/|//[^\n]*', '', text, flags=re.S)
+              names = re.findall(r'^\s*versionName\s*=\s*"([^"\n]+)"\s*$', text, re.M)
+              codes = re.findall(r'^\s*versionCode\s*=\s*([1-9][0-9]*)\s*$', text, re.M)
+              if len(names) != 1 or len(codes) != 1:
+                  fail('Expected one literal versionName and positive versionCode in app/build.gradle.kts')
+              if int(codes[0]) > 2100000000:
+                  fail('versionCode exceeds Android publishing limit')
+              return names[0], int(codes[0])
 
-    - name: Upload Debug APK Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: TomatoPomodoro-Debug-APK
-        path: app/build/outputs/apk/debug/app-debug.apk
-        retention-days: 7
+          tag = os.environ['RELEASE_TAG']
+          version = stable_version(tag)
+          if version is None:
+              fail('Release tags must be stable SemVer: vMAJOR.MINOR.PATCH (no leading zeroes)')
+          name, code = gradle_version(Path('app/build.gradle.kts').read_text(encoding='utf-8'))
+          if tag != 'v' + name:
+              fail(f'Tag {tag} does not match Gradle versionName {name}')
+          commit = subprocess.check_output(['git', 'rev-parse', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
+          if commit != os.environ['GITHUB_SHA']:
+              fail('Tag no longer points to the workflow commit')
 
-    - name: Build Release APK (main push only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      env:
-        STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-      run: |
-        gradle assembleRelease
+          releases = [release for page in json.loads(
+              Path(os.environ['RUNNER_TEMP'], 'releases.json').read_text(encoding='utf-8')
+          ) for release in page]
+          if any(release.get('tag_name') == tag for release in releases):
+              fail(f'Release {tag} already exists; never overwrite or retry a published tag')
+          previous = [release for release in releases
+                      if release.get('draft') is False and release.get('prerelease') is False
+                      and stable_version(release.get('tag_name', '')) is not None]
+          if previous:
+              release = max(previous, key=lambda item: stable_version(item['tag_name']))
+              previous_tag = release['tag_name']
+              if version <= stable_version(previous_tag):
+                  fail(f'{tag} must be newer than the highest published stable release {previous_tag}')
+              metadata = [asset for asset in release.get('assets', [])
+                          if asset.get('name') == 'version-metadata.json']
+              if len(metadata) > 1:
+                  fail('Previous release contains ambiguous version metadata')
+              if metadata:
+                  asset_id = metadata[0].get('id')
+                  if type(asset_id) is not int or asset_id <= 0:
+                      fail('Invalid previous release metadata asset ID')
+                  raw = subprocess.check_output([
+                      'gh', 'api', f'repos/{os.environ["GITHUB_REPOSITORY"]}/releases/assets/{asset_id}',
+                      '-H', 'Accept: application/octet-stream'
+                  ])
+                  data = json.loads(raw)
+                  if (data.get('schemaVersion') != 1 or data.get('tag') != previous_tag
+                          or data.get('versionName') != previous_tag[1:]
+                          or type(data.get('versionCode')) is not int
+                          or not 0 < data['versionCode'] <= 2100000000):
+                      fail('Previous release metadata is invalid; refusing to guess versionCode')
+                  previous_code = data['versionCode']
+              else:
+                  # Legacy releases lack metadata: inspect the version file at that exact tag.
+                  source = subprocess.check_output([
+                      'git', 'show', f'refs/tags/{previous_tag}:app/build.gradle.kts'
+                  ], text=True)
+                  previous_name, previous_code = gradle_version(source)
+                  if previous_tag != 'v' + previous_name:
+                      fail('Previous release tag and historical Gradle versionName disagree')
+              if code <= previous_code:
+                  fail(f'versionCode {code} must exceed {previous_tag} versionCode {previous_code}')
+          else:
+              print('No previous stable release: validating the initial positive versionCode')
 
-    - name: Rename Release APK (main push only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      run: |
-        VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
-        echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-        mkdir -p release-out
-        cp app/build/outputs/apk/release/app-release.apk "release-out/洋柿子ToDo-v${VERSION}.apk"
-        ls -la release-out/
+          Path('release-out').mkdir(exist_ok=True)
+          Path('release-out/version-metadata.json').write_text(json.dumps({
+              'schemaVersion': 1, 'tag': tag, 'versionName': name,
+              'versionCode': code, 'commit': commit
+          }, indent=2) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'RELEASE_VERSION={name}\n')
+          PY
 
-    - name: Upload Release APK Artifact (main push only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: actions/upload-artifact@v4
-      with:
-        name: 洋柿子ToDo-Release-APK
-        path: release-out/*.apk
-        retention-days: 30
+      - name: Decode release keystore
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$UPLOAD_KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+          test -s "$RUNNER_TEMP/release-keystore.jks"
 
-    - name: Publish GitHub Release (main push only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: v${{ env.VERSION }}
-        name: 洋柿子ToDo v${{ env.VERSION }}
-        generate_release_notes: true
-        files: release-out/*.apk
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build signed release APK using wrapper
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+          bash ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Verify built APK version and prepare ASCII asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          output = Path('app/build/outputs/apk/release')
+          built = json.loads((output / 'output-metadata.json').read_text(encoding='utf-8'))['elements']
+          expected = json.loads(Path('release-out/version-metadata.json').read_text(encoding='utf-8'))
+          if (len(built) != 1 or built[0].get('versionName') != expected['versionName']
+                  or built[0].get('versionCode') != expected['versionCode']
+                  or built[0].get('outputFile') != 'app-release.apk'):
+              raise SystemExit('Built APK metadata does not match validated release version')
+          shutil.copyfile(output / 'app-release.apk',
+                          Path('release-out', f'YangshiziToDo-v{os.environ["RELEASE_VERSION"]}.apk'))
+          PY
+
+      - name: Publish new release without changing existing releases or tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --verify-tag never creates a tag; `release create` fails if a release already exists.
+          # Never use release upload --clobber, release edit, or a force-pushed tag.
+          gh release create "$RELEASE_TAG" \
+            "release-out/YangshiziToDo-v${RELEASE_VERSION}.apk" \
+            release-out/version-metadata.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "洋柿子ToDo v${RELEASE_VERSION}" \
+            --generate-notes
+
+      - name: Remove release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release-keystore.jks"

@@ -13,8 +13,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
@@ -27,6 +29,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -54,6 +58,9 @@ fun TaskListScreen(
     val tasks by viewModel.allTasks.collectAsStateWithLifecycle()
     val selectedTask by viewModel.selectedTask.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val globalWorkMins by viewModel.workDurationMinutes.collectAsStateWithLifecycle()
+    val globalBreakMins by viewModel.breakDurationMinutes.collectAsStateWithLifecycle()
+    val globalLongBreakMins by viewModel.longBreakDurationMinutes.collectAsStateWithLifecycle()
 
     var showAddDialog by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskEntity?>(null) }
@@ -262,7 +269,10 @@ fun TaskListScreen(
                                     )
                                 }
                             },
-                            dateFormatter = dateFormatter
+                            dateFormatter = dateFormatter,
+                            globalWorkMins = globalWorkMins,
+                            globalBreakMins = globalBreakMins,
+                            globalLongBreakMins = globalLongBreakMins
                         )
                     }
                 }
@@ -275,6 +285,9 @@ fun TaskListScreen(
         TaskEditorDialog(
             task = null,
             dateFormatter = dateFormatter,
+            globalWorkMins = globalWorkMins,
+            globalBreakMins = globalBreakMins,
+            globalLongBreakMins = globalLongBreakMins,
             onDismiss = { showAddDialog = false },
             onSave = { result ->
                 viewModel.insertTask(
@@ -290,6 +303,9 @@ fun TaskListScreen(
         TaskEditorDialog(
             task = task,
             dateFormatter = dateFormatter,
+            globalWorkMins = globalWorkMins,
+            globalBreakMins = globalBreakMins,
+            globalLongBreakMins = globalLongBreakMins,
             onDismiss = { editingTask = null },
             onSave = { result ->
                 viewModel.updateTask(
@@ -327,6 +343,9 @@ private data class TaskEditorResult(
 private fun TaskEditorDialog(
     task: TaskEntity?,
     dateFormatter: SimpleDateFormat,
+    globalWorkMins: Int,
+    globalBreakMins: Int,
+    globalLongBreakMins: Int,
     onDismiss: () -> Unit,
     onSave: (TaskEditorResult) -> Unit
 ) {
@@ -337,12 +356,10 @@ private fun TaskEditorDialog(
     var estimatedPoms by remember(task?.id) { mutableIntStateOf(task?.estimatedPomodoros ?: 2) }
     var dueDateMs by remember(task?.id) { mutableStateOf(task?.dueDate) }
     var timerMode by remember(task?.id) { mutableStateOf(task?.timerMode ?: "countdown") }
-    var useGlobalDurations by remember(task?.id) {
-        mutableStateOf(task?.workDurationMin == null && task?.breakDurationMin == null && task?.longBreakDurationMin == null)
-    }
-    var workDurationMin by remember(task?.id) { mutableIntStateOf(task?.workDurationMin ?: 25) }
-    var breakDurationMin by remember(task?.id) { mutableIntStateOf(task?.breakDurationMin ?: 5) }
-    var longBreakDurationMin by remember(task?.id) { mutableIntStateOf(task?.longBreakDurationMin ?: 15) }
+    // Keep each nullable override independent; untouched inherited fields must remain null.
+    var workDurationMin by remember(task?.id) { mutableStateOf(task?.workDurationMin) }
+    var breakDurationMin by remember(task?.id) { mutableStateOf(task?.breakDurationMin) }
+    var longBreakDurationMin by remember(task?.id) { mutableStateOf(task?.longBreakDurationMin) }
 
     val itemCategories = listOf("工作", "学习", "生活", "其他")
     val timerModes = listOf("countdown" to "倒计时", "countup" to "正向计时")
@@ -353,7 +370,11 @@ private fun TaskEditorDialog(
         text = {
             Column(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState())
+                    .testTag("task_editor_body")
             ) {
                 OutlinedTextField(
                     value = title,
@@ -432,21 +453,37 @@ private fun TaskEditorDialog(
                 }
 
                 Text("番茄时长", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = useGlobalDurations, onCheckedChange = { useGlobalDurations = it })
-                    Spacer(Modifier.width(8.dp))
-                    Text("跟随系统设置", style = MaterialTheme.typography.bodyMedium)
-                }
-                if (!useGlobalDurations) {
-                    DurationStepperRow("工作", workDurationMin, 1, 180) { workDurationMin = it }
+                TaskDurationSetting(
+                    label = "工作",
+                    overrideMinutes = workDurationMin,
+                    globalMinutes = globalWorkMins,
+                    maxMinutes = 180,
+                    testTag = "task_work_duration",
+                    onChange = { workDurationMin = it }
+                )
+                if (workDurationMin != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(15, 25, 45).forEach { minutes ->
                             TextButton(onClick = { workDurationMin = minutes }) { Text("${minutes}分") }
                         }
                     }
-                    DurationStepperRow("短休息", breakDurationMin, 1, 60) { breakDurationMin = it }
-                    DurationStepperRow("长休息", longBreakDurationMin, 1, 120) { longBreakDurationMin = it }
                 }
+                TaskDurationSetting(
+                    label = "短休息",
+                    overrideMinutes = breakDurationMin,
+                    globalMinutes = globalBreakMins,
+                    maxMinutes = 60,
+                    testTag = "task_break_duration",
+                    onChange = { breakDurationMin = it }
+                )
+                TaskDurationSetting(
+                    label = "长休息",
+                    overrideMinutes = longBreakDurationMin,
+                    globalMinutes = globalLongBreakMins,
+                    maxMinutes = 120,
+                    testTag = "task_long_break_duration",
+                    onChange = { longBreakDurationMin = it }
+                )
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -485,7 +522,9 @@ private fun TaskEditorDialog(
                     }
                     Button(
                         onClick = {
-                            val calendar = Calendar.getInstance()
+                            val calendar = Calendar.getInstance().apply {
+                                dueDateMs?.let { timeInMillis = it }
+                            }
                             DatePickerDialog(
                                 context,
                                 { _, year, month, dayOfMonth ->
@@ -522,19 +561,20 @@ private fun TaskEditorDialog(
                     if (normalizedTitle.isNotBlank()) {
                         onSave(
                             TaskEditorResult(
-                                title = normalizedTitle,
-                                description = description.trim(),
+                                title = if (title == task?.title) title else normalizedTitle,
+                                description = if (description == task?.description) description else description.trim(),
                                 category = selectedCategory,
                                 dueDate = dueDateMs,
                                 estimatedPoms = estimatedPoms,
                                 timerMode = timerMode,
-                                workDurationMin = if (useGlobalDurations) null else workDurationMin,
-                                breakDurationMin = if (useGlobalDurations) null else breakDurationMin,
-                                longBreakDurationMin = if (useGlobalDurations) null else longBreakDurationMin
+                                workDurationMin = workDurationMin,
+                                breakDurationMin = breakDurationMin,
+                                longBreakDurationMin = longBreakDurationMin
                             )
                         )
                     }
                 },
+                enabled = title.isNotBlank(),
                 modifier = Modifier.testTag(if (task == null) "confirm_add_task_button" else "confirm_edit_task_button")
             ) {
                 Text("保存")
@@ -549,6 +589,43 @@ private fun TaskEditorDialog(
 }
 
 @Composable
+private fun TaskDurationSetting(
+    label: String,
+    overrideMinutes: Int?,
+    globalMinutes: Int,
+    maxMinutes: Int,
+    testTag: String,
+    onChange: (Int?) -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = if (overrideMinutes == null) "跟随全局 · ${globalMinutes}分" else "自定义时长",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = overrideMinutes == null,
+                onCheckedChange = { inherit -> onChange(if (inherit) null else globalMinutes) },
+                modifier = Modifier
+                    .testTag("${testTag}_inherit")
+                    .semantics { contentDescription = "${label}跟随全局设置" }
+            )
+        }
+        if (overrideMinutes != null) {
+            DurationStepperRow(label, overrideMinutes, 1, maxMinutes) { onChange(it) }
+        }
+    }
+}
+
+@Composable
 private fun DurationStepperRow(label: String, value: Int, min: Int, max: Int, onChange: (Int) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -557,11 +634,11 @@ private fun DurationStepperRow(label: String, value: Int, min: Int, max: Int, on
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (value > min) onChange(value - 1) }) {
+            IconButton(onClick = { onChange(value - 1) }, enabled = value > min) {
                 Icon(Icons.Default.Remove, contentDescription = "减少${label}时长")
             }
             Text("${value}分", modifier = Modifier.widthIn(min = 44.dp), textAlign = TextAlign.Center)
-            IconButton(onClick = { if (value < max) onChange(value + 1) }) {
+            IconButton(onClick = { onChange(value + 1) }, enabled = value < max) {
                 Icon(Icons.Default.Add, contentDescription = "增加${label}时长")
             }
         }
@@ -578,8 +655,40 @@ fun TaskItemCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onSyncCalendar: () -> Unit,
-    dateFormatter: SimpleDateFormat
+    dateFormatter: SimpleDateFormat,
+    globalWorkMins: Int,
+    globalBreakMins: Int,
+    globalLongBreakMins: Int
 ) {
+    var showDeleteConfirmation by remember(task.id) { mutableStateOf(false) }
+    val inheritedDurationCount = listOf(task.workDurationMin, task.breakDurationMin, task.longBreakDurationMin).count { it == null }
+    val durationSource = when (inheritedDurationCount) {
+        3 -> "跟随全局"
+        0 -> "自定义"
+        else -> "部分跟随全局"
+    }
+    val isOverdue = !task.isCompleted && task.dueDate?.let { it < System.currentTimeMillis() } == true
+
+    if (showDeleteConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmation = false },
+            title = { Text("删除任务？") },
+            text = { Text("确定删除「${task.title}」？此操作无法撤销。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirmation = false
+                        onDelete()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_task_${task.id}")
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmation = false }) { Text("取消") }
+            }
+        )
+    }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -674,7 +783,7 @@ fun TaskItemCard(
                 }
 
                 IconButton(
-                    onClick = onDelete,
+                    onClick = { showDeleteConfirmation = true },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
@@ -691,6 +800,22 @@ fun TaskItemCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), thickness = 1.dp)
 
             Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "工作 ${task.workDurationMin ?: globalWorkMins} / 短休 ${task.breakDurationMin ?: globalBreakMins} / 长休 ${task.longBreakDurationMin ?: globalLongBreakMins} 分 · $durationSource",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("task_duration_summary_${task.id}")
+            )
+            Text(
+                text = task.dueDate?.let {
+                    "${if (isOverdue) "已逾期" else "到期"} · ${dateFormatter.format(Date(it))}"
+                } ?: "未设到期日期",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isOverdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("task_due_summary_${task.id}")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
 
             // Action Details Bottom Row
             Row(

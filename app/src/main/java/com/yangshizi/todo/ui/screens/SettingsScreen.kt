@@ -34,6 +34,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +44,8 @@ import androidx.core.graphics.drawable.toBitmap
 import com.yangshizi.todo.service.WhitelistManager
 import com.yangshizi.todo.ui.theme.surfaceCardVariant
 import com.yangshizi.todo.ui.viewmodel.PomodoroViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -51,6 +56,27 @@ fun SettingsScreen(
     val scrollState = rememberScrollState()
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var dndPermissionGranted by remember(viewModel) { mutableStateOf(viewModel.isDndPermissionGranted()) }
+    var usageAccessGranted by remember(viewModel) { mutableStateOf(viewModel.isUsageAccessGranted()) }
+    var overlayPermissionGranted by remember(viewModel) { mutableStateOf(viewModel.isOverlayPermissionGranted()) }
+    var accessibilityEnabled by remember(viewModel) { mutableStateOf(viewModel.isAccessibilityEnabled()) }
+    var notificationListenerEnabled by remember(viewModel) { mutableStateOf(viewModel.isNotificationListenerEnabled()) }
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                dndPermissionGranted = viewModel.isDndPermissionGranted()
+                usageAccessGranted = viewModel.isUsageAccessGranted()
+                overlayPermissionGranted = viewModel.isOverlayPermissionGranted()
+                accessibilityEnabled = viewModel.isAccessibilityEnabled()
+                notificationListenerEnabled = viewModel.isNotificationListenerEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val workMins by viewModel.workDurationMinutes.collectAsStateWithLifecycle()
     val breakMins by viewModel.breakDurationMinutes.collectAsStateWithLifecycle()
@@ -64,6 +90,7 @@ fun SettingsScreen(
 
     val backupCode by viewModel.backupCode.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val isRestoring by viewModel.isRestoring.collectAsStateWithLifecycle()
     val updateStatus by viewModel.updateStatus.collectAsStateWithLifecycle()
 
     val customWallpaperUri by viewModel.customWallpaperUri.collectAsStateWithLifecycle()
@@ -124,6 +151,10 @@ fun SettingsScreen(
 
     var manualJsonRestoreText by remember { mutableStateOf("") }
     var restoreCodeInput by remember { mutableStateOf("") }
+    var pendingRestore by remember { mutableStateOf<PendingRestore?>(null) }
+    var restoreSubmitting by remember { mutableStateOf(false) }
+    var copyingBackup by remember { mutableStateOf(false) }
+    val restoreBusy = restoreSubmitting || isRestoring
 
     Column(
         modifier = modifier
@@ -168,7 +199,7 @@ fun SettingsScreen(
                     minutes = workMins,
                     accentColor = MaterialTheme.colorScheme.primary,
                     valueRange = 5f..60f,
-                    steps = 11,
+                    steps = 10,
                     testTag = "work_duration_slider",
                     onEdit = {
                         durationTextInput = workMins.toString()
@@ -185,7 +216,7 @@ fun SettingsScreen(
                     minutes = breakMins,
                     accentColor = MaterialTheme.colorScheme.secondary,
                     valueRange = 1f..20f,
-                    steps = 19,
+                    steps = 18,
                     testTag = "break_duration_slider",
                     onEdit = {
                         durationTextInput = breakMins.toString()
@@ -202,7 +233,7 @@ fun SettingsScreen(
                     minutes = longBreakMins,
                     accentColor = MaterialTheme.colorScheme.tertiary,
                     valueRange = 5f..40f,
-                    steps = 7,
+                    steps = 6,
                     testTag = "long_break_duration_slider",
                     onEdit = {
                         durationTextInput = longBreakMins.toString()
@@ -822,7 +853,7 @@ fun SettingsScreen(
                     )
                 }
 
-                if (dndActive && !viewModel.isDndPermissionGranted()) {
+                if (dndActive && !dndPermissionGranted) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
@@ -868,7 +899,7 @@ fun SettingsScreen(
                     )
                 }
 
-                if (strictActive && !viewModel.isUsageAccessGranted()) {
+                if (strictActive && !usageAccessGranted) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
@@ -889,7 +920,7 @@ fun SettingsScreen(
                     }
                 }
 
-                if (strictActive && !viewModel.isOverlayPermissionGranted()) {
+                if (strictActive && !overlayPermissionGranted) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
@@ -919,7 +950,7 @@ fun SettingsScreen(
                 }
 
                 // 无障碍服务授权引导
-                if (strictActive && !viewModel.isAccessibilityEnabled()) {
+                if (strictActive && !accessibilityEnabled) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
@@ -939,7 +970,7 @@ fun SettingsScreen(
                     ) {
                         Text("🔑 点击授予『无障碍服务』(第二层拦截防护)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
-                } else if (strictActive && viewModel.isAccessibilityEnabled()) {
+                } else if (strictActive && accessibilityEnabled) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = "✅ 无障碍服务已启用，第二层拦截防护已生效",
@@ -1022,7 +1053,7 @@ fun SettingsScreen(
                     )
                 }
 
-                if (notifBlockActive && !viewModel.isNotificationListenerEnabled()) {
+                if (notifBlockActive && !notificationListenerEnabled) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
@@ -1091,10 +1122,24 @@ fun SettingsScreen(
 
                     OutlinedButton(
                         onClick = {
-                            val backupString = viewModel.copyBackupString()
-                            clipboardManager.setText(AnnotatedString(backupString))
-                            Toast.makeText(context, "备份代码已复制到剪贴板！", Toast.LENGTH_SHORT).show()
+                            if (!copyingBackup) {
+                                copyingBackup = true
+                                coroutineScope.launch {
+                                    try {
+                                        val backupString = viewModel.copyBackupString()
+                                        clipboardManager.setText(AnnotatedString(backupString))
+                                        Toast.makeText(context, "备份代码已复制到剪贴板！", Toast.LENGTH_SHORT).show()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "生成备份失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                                    } finally {
+                                        copyingBackup = false
+                                    }
+                                }
+                            }
                         },
+                        enabled = !copyingBackup && !restoreBusy,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("copy_backup_button")
@@ -1102,7 +1147,7 @@ fun SettingsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("拷贝备份文本", fontSize = 12.sp)
+                            Text(if (copyingBackup) "正在生成…" else "拷贝备份文本", fontSize = 12.sp)
                         }
                     }
                 }
@@ -1181,6 +1226,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = restoreCodeInput,
                         onValueChange = { restoreCodeInput = it },
+                        enabled = !restoreBusy,
                         placeholder = { Text("例: 6a8276f2...") },
                         maxLines = 1,
                         singleLine = true,
@@ -1192,11 +1238,11 @@ fun SettingsScreen(
                     )
                     Button(
                         onClick = {
-                            if (restoreCodeInput.isNotBlank()) {
-                                viewModel.restoreFromBackupCode(restoreCodeInput.trim())
-                                restoreCodeInput = ""
+                            if (!restoreBusy && restoreCodeInput.isNotBlank()) {
+                                pendingRestore = PendingRestore(restoreCodeInput.trim(), fromCloud = true)
                             }
                         },
+                        enabled = !restoreBusy && restoreCodeInput.isNotBlank(),
                         modifier = Modifier
                             .height(52.dp)
                             .testTag("restore_code_button")
@@ -1213,6 +1259,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = manualJsonRestoreText,
                     onValueChange = { manualJsonRestoreText = it },
+                    enabled = !restoreBusy,
                     placeholder = { Text("请在此粘贴导出的备份 JSON 字符段...") },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1223,16 +1270,11 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
                     onClick = {
-                        if (manualJsonRestoreText.isNotBlank()) {
-                            val success = viewModel.restoreFromJson(manualJsonRestoreText.trim())
-                            if (success) {
-                                Toast.makeText(context, "本地 JSON 恢复成功！", Toast.LENGTH_SHORT).show()
-                                manualJsonRestoreText = ""
-                            } else {
-                                Toast.makeText(context, "备份文本格式不正确，校验失败", Toast.LENGTH_SHORT).show()
-                            }
+                        if (!restoreBusy && manualJsonRestoreText.isNotBlank()) {
+                            pendingRestore = PendingRestore(manualJsonRestoreText.trim(), fromCloud = false)
                         }
                     },
+                    enabled = !restoreBusy && manualJsonRestoreText.isNotBlank(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("manual_restore_button"),
@@ -1241,7 +1283,7 @@ fun SettingsScreen(
                         contentColor = MaterialTheme.colorScheme.onTertiary
                     )
                 ) {
-                    Text("校验并导入本地备份", fontWeight = FontWeight.SemiBold)
+                    Text(if (restoreBusy) "正在恢复…" else "校验并导入本地备份", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1299,6 +1341,56 @@ fun SettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(30.dp))
+    }
+
+    pendingRestore?.let { request ->
+        AlertDialog(
+            onDismissRequest = { if (!restoreBusy) pendingRestore = null },
+            title = { Text(if (request.fromCloud) "确认从云端恢复？" else "确认导入本地备份？") },
+            text = {
+                Text("恢复会覆盖本机现有的任务与专注记录，且无法撤销。建议先备份当前数据。活动或暂停的计时会话期间不能恢复；应用不会自动停止计时。")
+            },
+            confirmButton = {
+                Button(
+                    enabled = !restoreBusy,
+                    modifier = Modifier.testTag("confirm_restore_button"),
+                    onClick = {
+                        if (!restoreBusy) {
+                            restoreSubmitting = true
+                            pendingRestore = null
+                            coroutineScope.launch {
+                                try {
+                                    if (request.fromCloud) {
+                                        viewModel.restoreFromBackupCode(request.content)
+                                    } else {
+                                        val success = viewModel.restoreFromJson(request.content)
+                                        if (success) {
+                                            manualJsonRestoreText = ""
+                                            Toast.makeText(context, "本地 JSON 恢复成功！", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                viewModel.syncStatus.value ?: "恢复失败，请检查备份格式并确认当前没有活动或暂停的计时会话",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "恢复失败，请稍后重试", Toast.LENGTH_LONG).show()
+                                } finally {
+                                    restoreSubmitting = false
+                                }
+                            }
+                        }
+                    }
+                ) { Text("覆盖并恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestore = null }, enabled = !restoreBusy) { Text("取消") }
+            }
+        )
     }
 
     activeEditingDurationType?.let { type ->
@@ -1364,6 +1456,8 @@ fun SettingsScreen(
         )
     }
 }
+
+private data class PendingRestore(val content: String, val fromCloud: Boolean)
 
 @Composable
 private fun DurationSettingItem(

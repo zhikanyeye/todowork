@@ -148,15 +148,12 @@ class LockAccessibilityService : AccessibilityService() {
 
     private fun handlePackageSwitch(pkg: String, event: AccessibilityEvent) {
         // 本应用不拦截
-        if (pkg == packageName) return
+        if (pkg == packageName) {
+            whitelistManager.clearWhitelistedAppLaunch()
+            return
+        }
 
-        // 系统必需白名单不拦截
-        if (pkg in SYSTEM_WHITELIST) return
-
-        // 用户白名单不拦截
-        if (whitelistManager.isWhitelisted(pkg)) return
-
-        // 启动器（桌面）特殊处理：不执行BACK，而是拉回应用
+        // 启动器不属于用户白名单；先处理桌面，避免系统集合抢先放行
         if (whitelistManager.isLauncher(pkg)) {
             if (SystemClock.uptimeMillis() - lastActionTime < COOLDOWN_MS) return
             lastActionTime = SystemClock.uptimeMillis()
@@ -164,6 +161,12 @@ class LockAccessibilityService : AccessibilityService() {
             bringAppToFront()
             return
         }
+
+        // 系统必需白名单不拦截
+        if (pkg in SYSTEM_WHITELIST) return
+
+        // 用户白名单不拦截
+        if (whitelistManager.isWhitelisted(pkg)) return
 
         // 冷却检查
         if (SystemClock.uptimeMillis() - lastActionTime < COOLDOWN_MS) return
@@ -186,6 +189,8 @@ class LockAccessibilityService : AccessibilityService() {
     }
 
     private fun checkDangerousClick(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString()
+        if (pkg != null && (pkg == packageName || whitelistManager.isWhitelisted(pkg))) return
         val source = event.source ?: return
         val text = event.text?.joinToString(" ") ?: return
         if (text.isBlank()) return

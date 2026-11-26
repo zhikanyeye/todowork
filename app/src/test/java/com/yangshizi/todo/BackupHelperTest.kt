@@ -1,6 +1,12 @@
 package com.yangshizi.todo
 
 import com.yangshizi.todo.data.sync.BackupHelper
+import com.yangshizi.todo.data.database.TaskEntity
+import com.yangshizi.todo.data.database.PomodoroLogEntity
+import org.json.JSONObject
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
@@ -35,7 +41,7 @@ class BackupHelperTest {
       }
       """.trimIndent()
 
-    val parsed = BackupHelper.deserializeData(json)
+    val parsed = BackupHelper.normalizeLegacyData(json)
 
     assertNotNull(parsed)
     val logs = parsed!!.second
@@ -60,7 +66,7 @@ class BackupHelperTest {
       ]
       """.trimIndent()
 
-    val parsed = BackupHelper.deserializeData(json)
+    val parsed = BackupHelper.normalizeLegacyData(json)
 
     assertNotNull(parsed)
     assertEquals(0, parsed!!.first.size)
@@ -100,7 +106,7 @@ class BackupHelperTest {
       }
       """.trimIndent()
 
-    val parsed = BackupHelper.deserializeData(json)
+    val parsed = BackupHelper.normalizeLegacyData(json)
 
     assertNotNull(parsed)
     val tasks = parsed!!.first
@@ -122,5 +128,72 @@ class BackupHelperTest {
     assertNotNull(reparsed)
     assertEquals(45, reparsed!!.first[0].workDurationMin)
     assertEquals(null, reparsed.first[1].longBreakDurationMin)
+  }
+
+  @Test
+  fun `versioned round trip preserves strings exactly and drops device calendar ids`() {
+    val text = "  \n" + "长文本😀\\\"".repeat(100) + "\t  "
+    val task = TaskEntity(id = 7, title = text, description = text, category = "undefined",
+      calendarEventId = 42L, lastUpdated = 1719820800000L)
+    val log = PomodoroLogEntity(id = 3, taskId = 7, taskTitle = "null", category = "",
+      timestamp = 1719820800000L)
+    val json = BackupHelper.serializeData(listOf(task), listOf(log))
+    val root = JSONObject(json)
+    assertEquals(BackupHelper.CURRENT_BACKUP_VERSION, root.getInt("version"))
+    assertFalse(root.getJSONArray("tasks").getJSONObject(0).has("calendarEventId"))
+    val parsed = BackupHelper.deserializeData(json)!!
+    assertEquals(task.copy(calendarEventId = null), parsed.first.single())
+    assertEquals(log, parsed.second.single())
+    root.getJSONArray("tasks").getJSONObject(0).put("calendarEventId", 999)
+    assertNull(BackupHelper.deserializeData(root.toString())!!.first.single().calendarEventId)
+    assertNull(BackupHelper.normalizeLegacyData(root.toString())!!.first.single().calendarEventId)
+  }
+
+  @Test
+  fun `restore rejects unrecognized partial malformed and unsupported snapshots`() {
+    val invalid = listOf("{}", "[]", "null", "<html>challenge</html>",
+      """{"tasks":[],"logs":[]} trailing""",
+      """{"tasks":[],"logs":[],}""", """{'tasks':[],'logs':[]}""",
+      """{"tasks":[],"tasks":[],"logs":[]}""",
+      """{"tasks":[]} """, """{"logs":[]} """,
+      """{"tasks":null,"logs":[]} """, """{"tasks":{},"logs":[]} """,
+      """{"version":2,"tasks":[],"logs":[]} """,
+      """{"version":1.0,"tasks":[],"logs":[]} """,
+      """{"tasks":[{"title":"valid"},null],"logs":[]} """,
+      """{"tasks":[{"title":"valid"},{"title":4}],"logs":[]} """,
+      """{"tasks":[],"logs":[{"title":"bad","timestamp":0,"durationMinutes":25}]} """)
+    invalid.forEach { json ->
+      assertNull(json, BackupHelper.deserializeData(json))
+      assertFalse(json, BackupHelper.validateForRestore(json).isValid)
+      assertNotNull(BackupHelper.validateForRestore(json).error)
+    }
+  }
+
+  @Test
+  fun `restore validates every record and rejects duplicate ids and coercions`() {
+    val json = BackupHelper.serializeData(listOf(TaskEntity(id = 1, title = "good")), emptyList())
+    val invalidFields = listOf("id" to 1.5, "estimatedPomodoros" to 0,
+      "completedPomodoros" to -1, "isCompleted" to "false", "workDurationMin" to -1,
+      "description" to JSONObject.NULL, "lastUpdated" to 0, "dueDate" to "oops")
+    invalidFields.forEach { (key, value) ->
+      val root = JSONObject(json)
+      root.getJSONArray("tasks").getJSONObject(0).put(key, value)
+      assertFalse(key, BackupHelper.validateForRestore(root.toString()).isValid)
+    }
+    val root = JSONObject(json)
+    root.getJSONArray("tasks").put(root.getJSONArray("tasks").getJSONObject(0))
+    assertFalse(BackupHelper.validateForRestore(root.toString()).isValid)
+  }
+
+  @Test
+  fun `recognized complete legacy snapshots remain supported without truncating strings`() {
+    val json = """{"todos":[{"name":"  ","description":"null","calendarEventId":3}],"history":[{"taskName":"legacy","createdAt":1719820800,"duration":1500000}]}"""
+    val result = BackupHelper.validateForRestore(json)
+    assertTrue(result.error, result.isValid)
+    assertEquals("  ", result.data!!.first.single().title)
+    assertEquals("null", result.data.first.single().description)
+    assertNull(result.data.first.single().calendarEventId)
+    assertEquals(25, result.data.second.single().durationMinutes)
+    assertTrue(BackupHelper.validateForRestore("""{"version":1,"tasks":[],"logs":[]}""").isValid)
   }
 }

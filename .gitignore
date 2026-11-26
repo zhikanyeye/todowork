@@ -39,6 +39,10 @@ build-rename.log
 /music/
 /.build-outputs/
 
+# Python test cache
+__pycache__/
+*.py[cod]
+
 # 助手与临时文件
 /.agents/
 /.codex_write_probe.tmp

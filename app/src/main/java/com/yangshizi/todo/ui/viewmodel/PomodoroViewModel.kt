@@ -19,7 +19,8 @@ import com.yangshizi.todo.BuildConfig
 import com.yangshizi.todo.data.audio.AmbientAudioSynth
 import com.yangshizi.todo.data.audio.RealAudioPlayer
 import com.yangshizi.todo.data.audio.ToneSynth
-import com.yangshizi.todo.data.database.AppDatabase
+import com.yangshizi.todo.data.timer.FocusSession
+import com.yangshizi.todo.data.timer.FocusSessionStore
 import com.yangshizi.todo.data.database.PomodoroLogEntity
 import com.yangshizi.todo.data.database.TaskEntity
 import com.yangshizi.todo.data.repository.TaskRepository
@@ -124,6 +125,14 @@ class PomodoroViewModel(
     private var toneGenerator: android.media.ToneGenerator? = null
     private var soundPreviewJob: Job? = null
 
+    private val quoteRepository = com.yangshizi.todo.data.quote.QuoteRepository(context)
+    private val _focusQuote = MutableStateFlow(quoteRepository.loadCached().first())
+    val focusQuote: StateFlow<com.yangshizi.todo.data.quote.FocusQuote> = _focusQuote.asStateFlow()
+    private var quotePool = quoteRepository.loadCached()
+    private var quoteIndex = 0
+    private var quoteJob: Job? = null
+    private var quoteRefreshJob: Job? = null
+
     // Sync State
     private val _backupCode = MutableStateFlow<String?>(null)
     val backupCode: StateFlow<String?> = _backupCode.asStateFlow()
@@ -136,7 +145,11 @@ class PomodoroViewModel(
     // 墙钟锚点：计时运行时的目标结束时刻（基于 elapsedRealtime，不受系统时间修改影响）。
     // 剩余时间 = endTimeElapsedMs - SystemClock.elapsedRealtime()，息屏/Doze 下 delay 被批量
     // 补发也只会让 UI 慢一拍，绝不会提前归零误判完成。0 表示未运行。
-    private var endTimeElapsedMs: Long = 0L
+    private var session: FocusSession? = null
+    private var finishingSession = false
+    private var selectionReady = prefs.getInt("selected_task_id", 0) == 0
+    private val _isRestoring = MutableStateFlow(false)
+    val isRestoring = _isRestoring.asStateFlow()
 
     init {
         // Load custom values
@@ -163,12 +176,12 @@ class PomodoroViewModel(
         strictModeEnabled.value = prefs.getBoolean("strict_mode_enabled", false)
         notificationBlockEnabled.value = prefs.getBoolean("notification_block_enabled", false)
 
-        // Reset timer when work duration changes and persist updates
+        // Apply setting changes only to an idle timer.
         viewModelScope.launch {
             workDurationMinutes.collect { mins ->
                 prefs.edit().putInt("work_duration_minutes", mins).apply()
-                if (!_isRunning.value && !_isBreak.value) {
-                    resetTimer()
+                if (session == null && !_isBreak.value) {
+                    refreshIdleTimer()
                 }
             }
         }
@@ -223,16 +236,18 @@ class PomodoroViewModel(
             }
         }
         viewModelScope.launch {
-            allTasks.collect { tasks ->
+            repository.allTasks.collect { tasks ->
+                val firstLoad = !selectionReady
+                selectionReady = true
                 val selectedId = prefs.getInt("selected_task_id", 0)
                 if (selectedId <= 0) {
                     if (_selectedTask.value != null) _selectedTask.value = null
                     return@collect
                 }
-                if (tasks.isEmpty()) return@collect
                 val fresh = tasks.firstOrNull { it.id == selectedId }
                 if (fresh != null) {
                     _selectedTask.value = fresh
+                    if (firstLoad && session == null) applyTaskTimerMode(fresh)
                 } else {
                     prefs.edit().remove("selected_task_id").apply()
                     _selectedTask.value = null
@@ -502,15 +517,9 @@ class PomodoroViewModel(
      * 设置正向计时模式
      */
     fun setCountUpMode(enabled: Boolean) {
-        if (_isRunning.value) return // 计时中不允许切换
+        if (session != null || _isBreak.value) return
         _isCountUpMode.value = enabled
-        prefs.edit().putBoolean("is_count_up_mode", enabled).apply()
-        if (enabled) {
-            _remainingTimeMs.value = 0L
-            _totalTimeMs.value = 0L
-        } else {
-            resetTimer()
-        }
+        refreshIdleTimer()
     }
 
     /**
@@ -764,11 +773,13 @@ class PomodoroViewModel(
 
     fun updateTask(task: TaskEntity) {
         viewModelScope.launch {
-            var updated = task.copy(lastUpdated = System.currentTimeMillis())
+            val latest = repository.getTaskById(task.id) ?: return@launch
+            if (session?.taskId == task.id || _isRestoring.value) return@launch
+            var updated = task.copy(calendarEventId = latest.calendarEventId, completedPomodoros = latest.completedPomodoros, isCompleted = latest.isCompleted, lastUpdated = System.currentTimeMillis())
             repository.updateTask(updated)
             if (_selectedTask.value?.id == task.id) {
                 _selectedTask.value = updated
-                if (!_isRunning.value && !_isBreak.value) resetTimer()
+                if (session == null && !_isBreak.value) applyTaskTimerMode(updated)
             }
             if (updated.dueDate == null) {
                 updated.calendarEventId?.let { CalendarSyncHelper.removeCalendarEvent(context, it) }
@@ -784,9 +795,11 @@ class PomodoroViewModel(
 
     fun deleteTask(task: TaskEntity) {
         viewModelScope.launch {
+            val latest = repository.getTaskById(task.id) ?: return@launch
+            if (session?.taskId == task.id || _isRestoring.value) return@launch
             // Remove calendar event if it exists
-            task.calendarEventId?.let { eventId ->
-                CalendarSyncHelper.removeCalendarEvent(context, eventId)
+            latest.calendarEventId?.let { eventId ->
+                withContext(Dispatchers.IO) { CalendarSyncHelper.removeCalendarEvent(context, eventId) }
             }
             repository.deleteTask(task)
             if (_selectedTask.value?.id == task.id) {
@@ -797,23 +810,22 @@ class PomodoroViewModel(
     }
 
     fun selectTask(task: TaskEntity?) {
+        if (session != null || _isRestoring.value) return
         _selectedTask.value = task
         prefs.edit().apply {
             if (task == null) remove("selected_task_id") else putInt("selected_task_id", task.id)
         }.apply()
-        // 切换任务时自动应用该任务的计时模式
-        if (!_isRunning.value) {
-            val isCountUp = task?.timerMode == "countup"
-            if (_isCountUpMode.value != isCountUp) {
-                setCountUpMode(isCountUp)
-            }
-            if (!isCountUp && !_isBreak.value) resetTimer()
-        }
+        applyTaskTimerMode(task)
+    }
+
+    private fun applyTaskTimerMode(task: TaskEntity?) {
+        _isCountUpMode.value = task?.timerMode == "countup"
+        refreshIdleTimer()
     }
 
     /** 切换当前计时模式，并同步更新选中任务的 timerMode */
     fun toggleTimerMode() {
-        if (_isRunning.value) return
+        if (session != null || _isBreak.value || _isRestoring.value) return
         val newMode = !isCountUpMode.value
         setCountUpMode(newMode)
         // 如果选中了任务，同步更新任务的计时模式
@@ -944,6 +956,8 @@ class PomodoroViewModel(
     override fun onCleared() {
         super.onCleared()
         soundPreviewJob?.cancel()
+        quoteJob?.cancel()
+        quoteRefreshJob?.cancel()
         stopCustomMusic()
         RealAudioPlayer.stopAll()
         ToneSynth.stopAll()
@@ -955,129 +969,119 @@ class PomodoroViewModel(
         toneGenerator = null
     }
 
-    // 正向计时的起始锚点（elapsedRealtime），0 表示未运行
-    private var startElapsedMs: Long = 0L
-
-    // Timer Controls
-    fun startTimer() {
-        if (_isRunning.value) return
-        // 防重入：确保只有一个计时协程，杜绝双计时器并发导致剩余时间被多次扣减。
-        timerJob?.cancel()
-        _isRunning.value = true
-
-        // 工作模式自动进入沉浸式全屏
-        if (!_isBreak.value) {
-            immersiveFocusEnabled.value = true
+    private fun restoreSession() {
+        val saved = FocusSessionStore.read(context)
+        if (saved == null) {
+            FocusSessionStore.save(context, null)
+            refreshIdleTimer()
+            return
         }
-
-        // 播放背景音：优先真实MP3，其次合成音，最后自定义音乐
-        playCurrentBackground()
-
-        // 专注期间播放合成滴答声（仅工作模式）
-        if (tickingEnabled.value && !_isBreak.value) {
-            ToneSynth.startTicking()
-        }
-
-        // Toggle system Do Not Disturb
-        setSystemDnd(true)
-
-        if (_isCountUpMode.value && !_isBreak.value) {
-            // 正向计时：从 0 开始往上计
-            startElapsedMs = SystemClock.elapsedRealtime() - _remainingTimeMs.value
-            _totalTimeMs.value = 0L
-            prefs.edit()
-                .putLong("remaining_time_ms", _remainingTimeMs.value)
-                .putLong("focus_start_elapsed", startElapsedMs)
-                .apply()
-
-            timerJob = viewModelScope.launch {
-                while (true) {
-                    val elapsed = SystemClock.elapsedRealtime() - startElapsedMs
-                    _remainingTimeMs.value = elapsed
-                    prefs.edit().putLong("remaining_time_ms", elapsed).apply()
-                    delay(250)
-                }
+        session = saved
+        _isBreak.value = !saved.isWork
+        _isLongBreak.value = saved.phase == FocusSession.Phase.LONG_BREAK
+        _isCountUpMode.value = saved.countUp
+        _totalTimeMs.value = saved.totalMs
+        val restored = saved.copy(timeMs = saved.valueAt(context), running = false)
+        _remainingTimeMs.value = restored.timeMs
+        when {
+            saved.completedAt != null -> completeWork(saved, notify = false)
+            saved.running && !saved.countsUp && restored.timeMs == 0L -> {
+                if (saved.isWork) completeWork(restored.copy(completedAt = minOf(System.currentTimeMillis(), saved.wallAnchor + saved.timeMs)), notify = false)
+                else finishBreak()
             }
-        } else {
-            // 倒计时模式：墙钟锚定
-            endTimeElapsedMs = SystemClock.elapsedRealtime() + _remainingTimeMs.value
-            prefs.edit()
-                .putLong("remaining_time_ms", _remainingTimeMs.value)
-                .putLong("focus_end_elapsed", endTimeElapsedMs)
-                .apply()
-
-            timerJob = viewModelScope.launch {
-                var lastBeepSec = -1L
-                while (true) {
-                    val remain = (endTimeElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                    _remainingTimeMs.value = remain
-                    prefs.edit().putLong("remaining_time_ms", remain).apply()
-
-                    if (remain <= 0L) break
-
-                    // 最后10秒倒计时蜂鸣（仅工作模式，每秒最多一次）
-                    val remainingSecs = remain / 1000
-                    if (!_isBreak.value && remainingSecs in 1..10 && soundEnabled.value && remainingSecs != lastBeepSec) {
-                        lastBeepSec = remainingSecs
-                        ToneSynth.playCountdownBeep()
-                    }
-                    delay(250)
-                }
-                onTimerComplete()
-            }
+            saved.running -> runSession(restored)
         }
     }
 
-    fun pauseTimer() {
-        _isRunning.value = false
-        immersiveFocusEnabled.value = false
-        timerJob?.cancel()
-        soundPreviewJob?.cancel()
-        soundPreviewJob = null
-
-        // 清除墙钟锚点
-        endTimeElapsedMs = 0L
-        startElapsedMs = 0L
-        prefs.edit().remove("focus_end_elapsed").remove("focus_start_elapsed").apply()
-
-        // Stop background sound synthesis
-        AmbientAudioSynth.stop()
-        stopCustomMusic()
-        RealAudioPlayer.stopBackground()
-        ToneSynth.stopTicking()
-        ToneSynth.stopCountdown()
-
-        // Deactivate system Do Not Disturb
-        setSystemDnd(false)
-    }
-
-    /** Resolve the active phase duration, preferring the selected task override. */
     private fun resolvedDurationMinutes(): Int {
         val task = _selectedTask.value
         return when {
             _isLongBreak.value -> task?.longBreakDurationMin ?: longBreakDurationMinutes.value
             _isBreak.value -> task?.breakDurationMin ?: breakDurationMinutes.value
             else -> task?.workDurationMin ?: workDurationMinutes.value
+        }.coerceAtLeast(1)
+    }
+
+    private fun refreshIdleTimer() {
+        val total = if (_isCountUpMode.value && !_isBreak.value) 0L else resolvedDurationMinutes() * 60_000L
+        _totalTimeMs.value = total
+        _remainingTimeMs.value = total
+    }
+
+    fun startTimer() {
+        if (_isRunning.value || finishingSession || _isRestoring.value || !selectionReady) return
+        val previous = session
+        if (previous != null) {
+            if (previous.completedAt != null) completeWork(previous, notify = false) else runSession(previous)
+            return
+        }
+        refreshIdleTimer()
+        val task = _selectedTask.value
+        runSession(FocusSession(
+            taskId = task?.id,
+            taskTitle = task?.title ?: "自由专注",
+            category = task?.category ?: "工作",
+            countUp = _isCountUpMode.value,
+            phase = when {
+                _isLongBreak.value -> FocusSession.Phase.LONG_BREAK
+                _isBreak.value -> FocusSession.Phase.SHORT_BREAK
+                else -> FocusSession.Phase.WORK
+            },
+            totalMs = _totalTimeMs.value,
+            timeMs = _remainingTimeMs.value
+        ))
+    }
+
+    private fun FocusSession.liveValue(): Long {
+        if (!running) return timeMs
+        val delta = (SystemClock.elapsedRealtime() - elapsedAnchor).coerceAtLeast(0L)
+        return if (countsUp) (timeMs + delta).coerceAtMost(FocusSession.MAX_MS) else (timeMs - delta).coerceAtLeast(0L)
+    }
+
+    private fun runSession(saved: FocusSession) {
+        timerJob?.cancel()
+        val running = saved.resume(context)
+        session = running
+        FocusSessionStore.save(context, running)
+        _remainingTimeMs.value = running.timeMs
+        _totalTimeMs.value = running.totalMs
+        _isRunning.value = true
+        if (running.isWork) immersiveFocusEnabled.value = true
+        playCurrentBackground()
+        if (tickingEnabled.value && running.isWork) ToneSynth.startTicking()
+        setSystemDnd(true)
+        timerJob = viewModelScope.launch {
+            var lastBeep = -1L
+            while (session === running && FocusSessionStore.hasSession(context)) {
+                val time = running.liveValue()
+                _remainingTimeMs.value = time
+                if (!running.countsUp && time == 0L) {
+                    timerJob = null
+                    if (running.isWork) completeWork(running.copy(timeMs = 0, running = false, completedAt = System.currentTimeMillis()))
+                    else {
+                        triggerAlertNotification()
+                        finishBreak()
+                    }
+                    return@launch
+                }
+                val seconds = time / 1_000L
+                if (running.isWork && !running.countsUp && seconds in 1..10 && soundEnabled.value && lastBeep != seconds) {
+                    lastBeep = seconds
+                    ToneSynth.playCountdownBeep()
+                }
+                delay(250)
+            }
+            if (session === running) abandonStrictFocusFromGuard()
         }
     }
 
-    private fun resolvedWorkDurationMinutes(): Int =
-        _selectedTask.value?.workDurationMin ?: workDurationMinutes.value
-
-    fun resetTimer() {
-        pauseTimer()
+    private fun stopTimerEffects() {
+        _isRunning.value = false
         immersiveFocusEnabled.value = false
-        if (_isCountUpMode.value && !_isBreak.value) {
-            // 正向计时模式重置为 0
-            _remainingTimeMs.value = 0L
-            _totalTimeMs.value = 0L
-        } else {
-            val minutes = resolvedDurationMinutes()
-            _remainingTimeMs.value = minutes * 60 * 1000L
-            _totalTimeMs.value = minutes * 60 * 1000L
-        }
-        prefs.edit().putLong("remaining_time_ms", _remainingTimeMs.value).apply()
-
+        timerJob?.cancel()
+        timerJob = null
+        soundPreviewJob?.cancel()
+        soundPreviewJob = null
         AmbientAudioSynth.stop()
         stopCustomMusic()
         RealAudioPlayer.stopBackground()
@@ -1086,175 +1090,128 @@ class PomodoroViewModel(
         setSystemDnd(false)
     }
 
+    fun pauseTimer() {
+        val running = session?.takeIf { it.running } ?: return
+        if (!FocusSessionStore.hasSession(context)) {
+            abandonStrictFocusFromGuard()
+            return
+        }
+        val paused = running.copy(timeMs = running.liveValue(), running = false)
+        if (!paused.countsUp && paused.timeMs == 0L) {
+            if (paused.isWork) completeWork(paused.copy(completedAt = System.currentTimeMillis())) else finishBreak()
+            return
+        }
+        session = paused
+        _remainingTimeMs.value = paused.timeMs
+        FocusSessionStore.save(context, paused)
+        stopTimerEffects()
+    }
+
+    fun resetTimer() {
+        if (finishingSession || session?.completedAt != null) return
+        session = null
+        FocusSessionStore.save(context, null)
+        stopTimerEffects()
+        refreshIdleTimer()
+    }
+
     fun abandonStrictFocusFromGuard() {
+        if (session?.running != true) return
         _showResetConfirm.value = false
-        prefs.edit().putBoolean("strict_focus_active", false).apply()
         _isBreak.value = false
         _isLongBreak.value = false
         resetTimer()
     }
 
-    /** 统计今日（自午夜起）已完成的工作番茄数，用于长休息判断 */
-    private fun countTodayWorkSessions(): Int {
-        val todayStart = Calendar.getInstance().apply {
+    private fun finishBreak() {
+        _isBreak.value = false
+        _isLongBreak.value = false
+        _selectedTask.value?.let { _isCountUpMode.value = it.timerMode == "countup" }
+        resetTimer()
+    }
+
+    private fun dayBounds(whenMs: Long): Pair<Long, Long> {
+        val day = Calendar.getInstance().apply {
+            timeInMillis = whenMs
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
-        return allLogs.value.count { it.category != "休息" && it.timestamp >= todayStart }
+        }
+        val start = day.timeInMillis
+        day.add(Calendar.DAY_OF_YEAR, 1)
+        return start to day.timeInMillis
     }
 
     fun skipSession() {
-        pauseTimer()
-        if (!_isBreak.value) {
-            // 工作中跳过：切换到休息（不记录日志）
+        if (finishingSession || session?.completedAt != null) return
+        if (_isBreak.value) finishBreak() else {
+            val (start, end) = dayBounds(System.currentTimeMillis())
+            val count = allLogs.value.count { it.category != "休息" && it.timestamp in start until end }
             _isBreak.value = true
-            val doneToday = countTodayWorkSessions()
-            if (doneToday > 0 && doneToday % 4 == 0) {
-                _isLongBreak.value = true
-            }
-        } else {
-            _isBreak.value = false
-            _isLongBreak.value = false
+            _isLongBreak.value = count > 0 && count % 4 == 0
+            resetTimer()
         }
-        resetTimer()
     }
 
-    /**
-     * 提前结束当前工作计时：记录实际已专注时长，切换到休息。
-     * 倒计时模式：实际时长 = 总时长 - 剩余时长
-     * 正向计时模式：实际时长 = 已计时长
-     */
     fun earlyFinishSession() {
-        if (_isBreak.value) return // 休息中不允许提前结束
-
-        val elapsedMs = if (_isCountUpMode.value) {
-            _remainingTimeMs.value
-        } else {
-            _totalTimeMs.value - _remainingTimeMs.value
-        }
-        if (elapsedMs <= 0L) {
-            _syncStatus.value = "尚未开始专注，不会记录番茄"
-            viewModelScope.launch {
-                delay(2500)
-                _syncStatus.value = null
-            }
+        val active = session?.takeIf { it.isWork && it.completedAt == null } ?: return
+        if (!FocusSessionStore.hasSession(context)) {
+            abandonStrictFocusFromGuard()
             return
         }
-        val elapsedMinutes = ((elapsedMs + 59999L) / 60000L).toInt()
-
-        pauseTimer()
-
-        // 播放合成完成提示音
-        if (soundEnabled.value) {
-            ToneSynth.playCompletionSound()
-        }
-
-        // 记录日志（使用实际时长）
-        val currentTask = _selectedTask.value
-        val category = currentTask?.category ?: "工作"
-        val taskTitle = currentTask?.title ?: "自由专注"
-
-        val log = PomodoroLogEntity(
-            taskId = currentTask?.id,
-            taskTitle = taskTitle,
-            category = category,
-            durationMinutes = elapsedMinutes
-        )
-        viewModelScope.launch {
-            repository.insertLog(log)
-
-            // 更新任务完成数
-            if (currentTask != null) {
-                val updatedPomCount = currentTask.completedPomodoros + 1
-                repository.updatePomodoroCount(currentTask.id, updatedPomCount)
-                val fresh = repository.getTaskById(currentTask.id)
-                if (fresh != null) {
-                    _selectedTask.value = fresh
-                }
-            }
-
-            // 切换到休息
-            _isBreak.value = true
-            // +1 因为刚插入的日志可能还未反映到 allLogs 中（Flow 异步发射）
-            val doneToday = countTodayWorkSessions() + 1
-            if (doneToday > 0 && doneToday % 4 == 0) {
-                _isLongBreak.value = true
-            }
-            resetTimer()
-            startTimer()
-        }
+        val time = active.liveValue()
+        if (if (active.countsUp) time == 0L else active.totalMs == time) return
+        completeWork(active.copy(timeMs = time, running = false, completedAt = System.currentTimeMillis()))
     }
 
-    private suspend fun onTimerComplete() {
-        _isRunning.value = false
-        triggerAlertNotification()
-
-        AmbientAudioSynth.stop()
-        stopCustomMusic()
-        RealAudioPlayer.stopBackground()
-        ToneSynth.stopTicking()
-        ToneSynth.stopCountdown()
-        setSystemDnd(false)
-
-        if (!_isBreak.value) {
-            // 工作完成！播放合成完成提示音
-            if (soundEnabled.value) {
-                ToneSynth.playCompletionSound()
-            }
-
-            // 1. Record Log - 使用实际专注时长
-            val currentTask = _selectedTask.value
-            val category = currentTask?.category ?: "工作"
-            val taskTitle = currentTask?.title ?: "自由专注"
-
-            // 倒计时完成用当前生效时长（任务自定义优先，回退全局），正向计时不走此路径（正向无自动完成）
-            val actualMinutes = if (_isCountUpMode.value) {
-                (_remainingTimeMs.value / 60000L).toInt().coerceAtLeast(1)
-            } else {
-                resolvedWorkDurationMinutes()
-            }
-
-            val log = PomodoroLogEntity(
-                taskId = currentTask?.id,
-                taskTitle = taskTitle,
-                category = category,
-                durationMinutes = actualMinutes
-            )
-            repository.insertLog(log)
-
-            // 2. Increment active task's completed counter
-            if (currentTask != null) {
-                val updatedPomCount = currentTask.completedPomodoros + 1
-                repository.updatePomodoroCount(currentTask.id, updatedPomCount)
-                val fresh = repository.getTaskById(currentTask.id)
-                if (fresh != null) {
-                    _selectedTask.value = fresh
+    private fun completeWork(completed: FocusSession, notify: Boolean = true) {
+        if (finishingSession) return
+        val timestamp = checkNotNull(completed.completedAt)
+        finishingSession = true
+        session = completed
+        _remainingTimeMs.value = completed.timeMs
+        FocusSessionStore.save(context, completed)
+        stopTimerEffects()
+        viewModelScope.launch {
+            try {
+                val elapsed = if (completed.countsUp) completed.timeMs else completed.totalMs - completed.timeMs
+                val (start, end) = dayBounds(timestamp)
+                val count = repository.completeSession(PomodoroLogEntity(
+                    taskId = completed.taskId,
+                    taskTitle = completed.taskTitle,
+                    category = completed.category,
+                    timestamp = timestamp,
+                    durationMinutes = ((elapsed + 59_999L) / 60_000L).coerceAtLeast(1).toInt(),
+                    sessionId = completed.id
+                ), start, end)
+                val task = completed.taskId?.let { repository.getTaskById(it) }
+                if (notify) {
+                    triggerAlertNotification()
+                    if (soundEnabled.value) ToneSynth.playCompletionSound()
                 }
+                _isBreak.value = true
+                _isLongBreak.value = count > 0 && count % 4 == 0
+                val minutes = if (_isLongBreak.value) task?.longBreakDurationMin ?: longBreakDurationMinutes.value
+                    else task?.breakDurationMin ?: breakDurationMinutes.value
+                val total = minutes.coerceAtLeast(1) * 60_000L
+                runSession(FocusSession(
+                    taskId = completed.taskId,
+                    taskTitle = completed.taskTitle,
+                    category = completed.category,
+                    countUp = completed.countUp,
+                    phase = if (_isLongBreak.value) FocusSession.Phase.LONG_BREAK else FocusSession.Phase.SHORT_BREAK,
+                    totalMs = total,
+                    timeMs = total
+                ))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e("PomodoroViewModel", "Failed to complete focus", error)
+                _syncStatus.value = "专注记录保存失败，点击开始可重试"
+            } finally {
+                finishingSession = false
             }
-
-            // 3. 自动切换到休息（双计时器设计）
-            _isBreak.value = true
-            // +1 因为刚插入的日志可能还未反映到 allLogs 中（Flow 异步发射）
-            val doneToday = countTodayWorkSessions() + 1
-            if (doneToday > 0 && doneToday % 4 == 0) {
-                _isLongBreak.value = true
-            }
-
-            // 4. 自动开始休息计时
-            resetTimer()
-            startTimer()
-        } else {
-            // 休息完成！播放合成完成提示音，切回工作
-            if (soundEnabled.value) {
-                ToneSynth.playCompletionSound()
-            }
-
-            _isBreak.value = false
-            _isLongBreak.value = false
-            resetTimer()
-            // 不自动开始工作，等用户手动点击
         }
     }
 
@@ -1411,6 +1368,36 @@ class PomodoroViewModel(
         }
     }
 
+    // ---- 一言：缓存兜底 + 定时轮转 + 后台刷新 ----
+
+    fun startQuoteRotation() {
+        if (quoteJob?.isActive == true) return
+        quoteJob = viewModelScope.launch {
+            while (true) {
+                delay(30_000)
+                nextQuote()
+            }
+        }
+        refreshQuotes()
+    }
+
+    fun nextQuote() {
+        if (quotePool.isEmpty()) quotePool = quoteRepository.loadCached()
+        quoteIndex = (quoteIndex + 1) % quotePool.size
+        _focusQuote.value = quotePool[quoteIndex]
+    }
+
+    fun refreshQuotes() {
+        if (quoteRefreshJob?.isActive == true) return
+        quoteRefreshJob = viewModelScope.launch {
+            val currentText = _focusQuote.value.text
+            quotePool = quoteRepository.refreshPool()
+            val currentIndex = quotePool.indexOfFirst { it.text == currentText }
+            quoteIndex = if (currentIndex >= 0) currentIndex else 0
+            _focusQuote.value = quotePool[quoteIndex]
+        }
+    }
+
     // ---- 远程更新检测 ----
 
     private val _updateInfo = MutableStateFlow<com.yangshizi.todo.data.update.UpdateChecker.ReleaseInfo?>(null)
@@ -1458,31 +1445,48 @@ class PomodoroViewModel(
     }
 
     // Cross-platform Backup / Sync Functions
-    fun copyBackupString(): String {
-        return BackupHelper.serializeData(allTasks.value, allLogs.value)
+    suspend fun copyBackupString(): String {
+        val snapshot = repository.backupSnapshot()
+        return BackupHelper.serializeData(snapshot.first, snapshot.second)
     }
 
-    fun restoreFromJson(jsonString: String): Boolean {
-        val parsed = BackupHelper.deserializeData(jsonString) ?: return false
-        // 防呆：解析成功但任务与日志都为空，视为无效备份，不清空现有数据。
-        if (parsed.first.isEmpty() && parsed.second.isEmpty()) return false
-        viewModelScope.launch {
-            // 原子化恢复：清空+写入在单事务内完成，失败整体回滚，避免丢光旧数据。
-            repository.replaceAll(parsed.first, parsed.second)
-            val selectedId = prefs.getInt("selected_task_id", 0)
-            if (selectedId > 0 && parsed.first.none { it.id == selectedId }) {
-                prefs.edit().remove("selected_task_id").apply()
-                _selectedTask.value = null
-            }
+    suspend fun restoreFromJson(jsonString: String): Boolean {
+        if (_isRunning.value || session != null || finishingSession) {
+            _syncStatus.value = "请先结束当前专注，再恢复备份"
+            return false
         }
-        return true
+        val validation = BackupHelper.validateForRestore(jsonString)
+        if (!validation.isValid) {
+            _syncStatus.value = validation.error ?: "备份格式无效"
+            return false
+        }
+        val parsed = validation.data ?: return false
+        _isRestoring.value = true
+        return try {
+            // 日历 ID 是设备本地资源，恢复时必须清空，避免误删目标设备上的无关事件。
+            val safeTasks = parsed.first.map { it.copy(calendarEventId = null) }
+            repository.replaceAll(safeTasks, parsed.second)
+            session = null
+            FocusSessionStore.save(context, null)
+            prefs.edit().remove("selected_task_id").apply()
+            _selectedTask.value = null
+            refreshIdleTimer()
+            true
+        } catch (error: Exception) {
+            Log.e("PomodoroViewModel", "Restore backup failed", error)
+            _syncStatus.value = "恢复失败：${error.message ?: "数据库写入错误"}"
+            false
+        } finally {
+            _isRestoring.value = false
+        }
     }
 
     fun uploadBackup() {
         viewModelScope.launch(Dispatchers.IO) {
             _syncStatus.value = "备份中..."
-            val json = BackupHelper.serializeData(allTasks.value, allLogs.value)
-            val code = BackupHelper.uploadToCloud(json, "user@aistudio.com")
+            val snapshot = repository.backupSnapshot()
+            val json = BackupHelper.serializeData(snapshot.first, snapshot.second)
+            val code = BackupHelper.uploadToCloud(json, "")
             
             if (code != null) {
                 _backupCode.value = code
@@ -1505,7 +1509,7 @@ class PomodoroViewModel(
                 val restoreSuccess = restoreFromJson(json)
                 if (restoreSuccess) {
                     _syncStatus.value = "快照恢复成功！已拉取所有任务和记录"
-                } else {
+                } else if (_syncStatus.value.isNullOrBlank()) {
                     _syncStatus.value = "快照格式解析失败"
                 }
             } else {
