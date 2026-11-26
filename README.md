@@ -127,7 +127,7 @@ export KEY_PASSWORD=同上
 - 分支 push、Pull Request 和手动运行只执行 `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`，上传 Debug APK 与验证报告；不会读取发布签名密钥或发布 Release。所有构建使用 JDK 21 和 `./gradlew`。
 - 在 GitHub 配置 `release` Environment，只允许受保护的 `v*` tags，建议启用人工审批。将 `UPLOAD_KEYSTORE_BASE64`、`STORE_PASSWORD`、`KEY_PASSWORD` 放在该 Environment 的 secrets 中；签名 alias 保持现有 `upload`。通过仓库 ruleset 禁止发布 tag 被强推、移动或删除。
 - 发布前由维护者更新 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`：tag 必须严格为 `vMAJOR.MINOR.PATCH`，与 `versionName` 完全一致，不允许前导零、预发布或 build metadata；版本号高于已发布的最高正式版本，且 `versionCode` 严格递增。
-- 完成分支验证与代码审查后，对要发布的提交创建全新的 tag 并推送，例如当前版本为 `1.1.0` 时：
+- 完成分支验证与代码审查后，对要发布的提交创建全新的 tag 并推送，例如当前版本为 `1.2.0` 时：
   ```bash
   git tag v1.1.0
   git push origin v1.1.0
@@ -161,7 +161,7 @@ export KEY_PASSWORD=同上
 前往 [**Releases**](https://github.com/zhikanyeye/todowork/releases/latest) 下载最新版
 **YangshiziToDo-vX.Y.Z.apk**。
 
-每次发布新版本后，旧版本应用会在启动时收到更新提醒。
+每次发布新版本后，旧版本应用会在启动时收到更新提醒。当前稳定版本为 **v1.2.0**。
 
 ---
 
