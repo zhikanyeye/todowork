@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -41,6 +42,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.graphics.drawable.toBitmap
+import com.yangshizi.todo.data.update.UpdateChecker
 import com.yangshizi.todo.service.WhitelistManager
 import com.yangshizi.todo.ui.theme.surfaceCardVariant
 import com.yangshizi.todo.ui.viewmodel.PomodoroViewModel
@@ -55,6 +57,7 @@ fun SettingsScreen(
 ) {
     val scrollState = rememberScrollState()
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -569,7 +572,10 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
                 )
 
-                com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.values().filter { it != com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.NONE }.forEach { sound ->
+                com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.values().filter {
+                    it != com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.NONE &&
+                        it != com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.FOCUS_PAD
+                }.forEach { sound ->
                     val isSelected = currentSelection == "synth:${sound.name}"
                     Column {
                         Row(
@@ -598,7 +604,6 @@ fun SettingsScreen(
                                 val desc = when (sound) {
                                     com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.WHITE_NOISE -> "全频段均匀遮蔽，有效拦截环境嘈杂"
                                     com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.BROWN_NOISE -> "低频厚重深色噪音，削弱环境人声和尖锐杂音"
-                                    com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.FOCUS_PAD -> "实时合成的原创和弦与轻微琶音，可听旋律性氛围"
                                     com.yangshizi.todo.data.audio.AmbientAudioSynth.SoundType.CUSTOM -> if (customMusicList.isEmpty()) "请先添加本地音频文件" else "已导入 ${customMusicList.size} 首自定义音乐"
                                     else -> ""
                                 }
@@ -1336,6 +1341,15 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+                TextButton(onClick = {
+                    try {
+                        uriHandler.openUri(UpdateChecker.RELEASES_PAGE)
+                    } catch (_: IllegalArgumentException) {
+                        Toast.makeText(context, "没有可打开发布页的浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                }) {
+                    Text("查看 GitHub 发布页")
                 }
             }
         }

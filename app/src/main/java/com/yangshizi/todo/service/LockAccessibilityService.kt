@@ -165,7 +165,7 @@ class LockAccessibilityService : AccessibilityService() {
         // 系统必需白名单不拦截
         if (pkg in SYSTEM_WHITELIST) return
 
-        // 用户白名单不拦截
+        // 用户白名单或系统必需应用一律放行，不再依赖启动来源或 grace 时间窗
         if (whitelistManager.isWhitelisted(pkg)) return
 
         // 冷却检查
@@ -225,12 +225,7 @@ class LockAccessibilityService : AccessibilityService() {
     private fun interceptRecentTasksIfCleaning(pkg: String) {
         if (SystemClock.uptimeMillis() - lastActionTime < COOLDOWN_MS) return
 
-        val root = rootInActiveWindow ?: run {
-            // 拿不到节点时，保守起见直接拉回（最近任务页本身就不应久留）
-            lastActionTime = SystemClock.uptimeMillis()
-            bringAppToFront()
-            return
-        }
+        val root = rootInActiveWindow ?: return
 
         val cleaningTexts = listOf(
             "清除全部", "全部清除", "清除所有", "一键清理", "清理全部",

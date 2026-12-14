@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
     private const val RELEASES_API = "https://api.github.com/repos/zhikanyeye/todowork/releases"
-    private const val RELEASES_PAGE = "https://github.com/zhikanyeye/todowork/releases"
+    const val RELEASES_PAGE = "https://github.com/zhikanyeye/todowork/releases"
     private const val PAGE_SIZE = 100
     private const val MAX_PAGES = 10
 

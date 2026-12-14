@@ -170,6 +170,10 @@ class PomodoroViewModel(
 
         val savedSound = prefs.getString("selected_sound", AmbientAudioSynth.SoundType.NONE.name)
         bgSoundType.value = kotlin.runCatching { AmbientAudioSynth.SoundType.valueOf(savedSound ?: "NONE") }.getOrDefault(AmbientAudioSynth.SoundType.NONE)
+        if (bgSoundType.value == AmbientAudioSynth.SoundType.FOCUS_PAD) {
+            bgSoundType.value = AmbientAudioSynth.SoundType.NONE
+            prefs.edit().putString("selected_sound", AmbientAudioSynth.SoundType.NONE.name).apply()
+        }
         realSoundType.value = RealAudioPlayer.RealSound.fromName(prefs.getString("real_sound", RealAudioPlayer.RealSound.NONE.name) ?: "NONE")
         tickingEnabled.value = prefs.getBoolean("ticking_enabled", false)
         dndEnabled.value = prefs.getBoolean("dnd_enabled", false)
@@ -625,7 +629,11 @@ class PomodoroViewModel(
 
         // 合成音（排除 NONE 和 CUSTOM，CUSTOM 单独处理）
         AmbientAudioSynth.SoundType.values()
-            .filter { it != AmbientAudioSynth.SoundType.NONE && it != AmbientAudioSynth.SoundType.CUSTOM }
+            .filter {
+                it != AmbientAudioSynth.SoundType.NONE &&
+                    it != AmbientAudioSynth.SoundType.CUSTOM &&
+                    it != AmbientAudioSynth.SoundType.FOCUS_PAD
+            }
             .forEach { allSounds.add("synth:${it.name}" to it.displayName) }
 
         // 真实MP3
@@ -1405,35 +1413,33 @@ class PomodoroViewModel(
 
     private val _updateStatus = MutableStateFlow<String?>(null)
     val updateStatus: StateFlow<String?> = _updateStatus.asStateFlow()
+    private var updateCheckJob: Job? = null
 
     /** 检查 GitHub Releases 是否有新版本。manual=true 时结果会以状态文本反馈。 */
+    @androidx.annotation.MainThread
     fun checkForUpdate(manual: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (manual) _updateStatus.value = "正在检查更新..."
-            val release = com.yangshizi.todo.data.update.UpdateChecker.fetchLatestRelease()
+        if (manual) _updateStatus.value = "正在检查更新…"
+        if (updateCheckJob?.isActive == true) return
+        if (!manual) _updateStatus.value = null
+
+        updateCheckJob = viewModelScope.launch {
+            val release = withContext(Dispatchers.IO) {
+                com.yangshizi.todo.data.update.UpdateChecker.fetchLatestRelease()
+            }
             val current = BuildConfig.VERSION_NAME
             if (release == null) {
-                _updateInfo.value = null
-                if (manual) {
-                    _updateStatus.value = "暂未获取到版本信息，请稍后再试"
-                    delay(2500)
-                    _updateStatus.value = null
-                }
+                if (_updateStatus.value != null) _updateStatus.value = "无法获取 GitHub 版本信息，请稍后重试"
                 return@launch
             }
             val hasNewer = com.yangshizi.todo.data.update.UpdateChecker.compareVersions(
                 release.versionName, current
             ) > 0
             _updateInfo.value = if (hasNewer) release else null
-            if (manual) {
+            if (_updateStatus.value != null) {
                 _updateStatus.value = if (hasNewer) {
                     "发现新版本 v${release.versionName}"
                 } else {
                     "当前已是最新版本 v$current"
-                }
-                delay(2500)
-                if (_updateStatus.value?.startsWith("当前已") == true || _updateStatus.value?.startsWith("发现") == true) {
-                    _updateStatus.value = null
                 }
             }
         }

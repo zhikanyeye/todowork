@@ -5,7 +5,10 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -28,6 +31,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -53,6 +57,7 @@ import com.yangshizi.todo.ui.viewmodel.PomodoroViewModel.WallpaperType
 import java.text.SimpleDateFormat
 import java.util.*
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PomodoroScreen(
     viewModel: PomodoroViewModel,
@@ -87,6 +92,7 @@ fun PomodoroScreen(
     var showOverlayPermissionDialog by remember { mutableStateOf(false) }
     var immersiveControlsVisible by remember { mutableStateOf(false) }
     var showWhitelistLauncher by remember { mutableStateOf(false) }
+    var showSoundPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(immersiveFocusEnabled) {
         if (immersiveFocusEnabled) {
@@ -127,7 +133,15 @@ fun PomodoroScreen(
             .filter { it != PomodoroViewModel.WallpaperType.CUSTOM || !customWallpaperUri.isNullOrEmpty() }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isLandscape = maxWidth > maxHeight
+        val immersiveDialSize = minOf(
+            if (isLandscape) 180.dp else 280.dp,
+            maxHeight * 0.40f
+        )
+        val immersiveTimeSize = minOf(72f, maxHeight.value * 0.105f).coerceAtLeast(36f).sp
+        val topClockPadding = if (isLandscape) 8.dp else minOf(48.dp, maxHeight * 0.07f)
+        val whitelistTopPadding = if (isLandscape) 48.dp else 68.dp
         // 1. Procedural artistic wallpaper background
         FocusWallpaper(
             wallpaperType = selectedWallpaper,
@@ -168,17 +182,37 @@ fun PomodoroScreen(
                         color = Color.White.copy(alpha = 0.7f),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 48.dp)
+                            .padding(top = topClockPadding)
                     )
 
-                    // 中心区域：进度环 + 倍计时钟
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.fillMaxSize()
-                    ) {
+                    // 横屏电子表钟：独立双栏布局，避免与上下控制区重叠
+                    if (isLandscape) {
+                        LandscapeFocusClock(
+                            formattedTime = formattedTime,
+                            isCountUp = isCountUpMode,
+                            isBreak = isBreak,
+                            isLongBreak = isLongBreak,
+                            taskTitle = if (isBreak) "休息中" else selectedTask?.title ?: "自由专注",
+                            quote = focusQuote.text,
+                            progress = progressFraction,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxSize()
+                                .padding(
+                                    top = 36.dp,
+                                    bottom = if (immersiveControlsVisible) 140.dp else 16.dp
+                                ),
+                            onQuoteClick = { viewModel.nextQuote() }
+                        )
+                    } else {
+                        // 中心区域：进度环 + 倍计时钟
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
                         // 圆形进度环背景
                         Canvas(
-                            modifier = Modifier.size(280.dp)
+                            modifier = Modifier.size(immersiveDialSize)
                         ) {
                             val strokePx = 6.dp.toPx()
                             val diameter = size.minDimension
@@ -209,7 +243,7 @@ fun PomodoroScreen(
                             Text(
                                 text = formattedTime,
                                 style = MaterialTheme.typography.displayLarge.copy(
-                                    fontSize = 72.sp,
+                                    fontSize = immersiveTimeSize,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.ExtraBold,
                                     letterSpacing = 0.sp
@@ -239,42 +273,44 @@ fun PomodoroScreen(
                             }
                         }
                     }
+                    }
 
-                    // 一言：30 秒轮转，网络不可用时自动使用缓存与本地语句
-                    AnimatedContent(
-                        targetState = focusQuote,
-                        transitionSpec = { fadeIn(tween(650)) togetherWith fadeOut(tween(450)) },
-                        label = "focusQuote",
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(start = 32.dp, end = 32.dp, bottom = 178.dp)
-                    ) { quote ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { viewModel.nextQuote() }
-                        ) {
-                            Text(
-                                text = "“ ${quote.text} ”",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Light,
-                                color = Color.White.copy(alpha = 0.88f),
-                                textAlign = TextAlign.Center,
-                                lineHeight = 26.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val attribution = listOf(quote.author, quote.source)
-                                .filter { it.isNotBlank() }.joinToString(" · ")
-                            if (attribution.isNotBlank()) {
+                    if (!isLandscape) {
+                        AnimatedContent(
+                            targetState = focusQuote,
+                            transitionSpec = { fadeIn(tween(650)) togetherWith fadeOut(tween(450)) },
+                            label = "focusQuote",
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(start = 32.dp, end = 32.dp, bottom = 178.dp)
+                        ) { quote ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { viewModel.nextQuote() }
+                            ) {
                                 Text(
-                                    text = attribution,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.50f),
-                                    modifier = Modifier.padding(top = 8.dp)
+                                    text = "“ ${quote.text} ”",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Light,
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 26.sp,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                val attribution = listOf(quote.author, quote.source)
+                                    .filter { it.isNotBlank() }.joinToString(" · ")
+                                if (attribution.isNotBlank()) {
+                                    Text(
+                                        text = attribution,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.50f),
+                                        modifier = Modifier.padding(top = 8.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -287,7 +323,7 @@ fun PomodoroScreen(
                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(top = 68.dp, end = 20.dp)
+                            .padding(top = whitelistTopPadding, end = 20.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -355,30 +391,35 @@ fun PomodoroScreen(
                                     Text("壁纸", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                 }
 
-                                FilledTonalButton(
-                                    onClick = {
-                                        viewModel.cycleAllSounds(previewWhenIdle = true)
-                                    },
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = Color.White.copy(alpha = 0.14f),
-                                        contentColor = Color.White
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = Color.White.copy(alpha = 0.14f),
+                                    contentColor = Color.White,
+                                    modifier = Modifier.combinedClickable(
+                                        role = androidx.compose.ui.semantics.Role.Button,
+                                        onClick = { viewModel.cycleAllSounds(previewWhenIdle = true) },
+                                        onLongClick = { showSoundPicker = true }
+                                    )
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.GraphicEq,
-                                        contentDescription = "切背景音",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = viewModel.getCurrentSoundName(),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 80.dp)
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.GraphicEq,
+                                            contentDescription = "短按切换背景音，长按选择",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = viewModel.getCurrentSoundName(),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 80.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1046,6 +1087,10 @@ fun PomodoroScreen(
     if (showWhitelistLauncher) {
         WhitelistLauncherDialog(onDismiss = { showWhitelistLauncher = false })
     }
+
+    if (showSoundPicker) {
+        SoundPickerDialog(onDismiss = { showSoundPicker = false }, viewModel = viewModel)
+    }
 }
 
 /** 白名单底部面板：大图标、清晰说明、启动不结束本次专注。 */
@@ -1140,12 +1185,21 @@ private fun WhitelistLauncherDialog(onDismiss: () -> Unit) {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 18.dp)
                             ) {
-                                val icon = remember(app.packageName) {
-                                    runCatching { context.packageManager.getApplicationIcon(app.packageName) }.getOrNull()
+                                val iconBitmap = remember(app.packageName) {
+                                    runCatching {
+                                        val drawable = context.packageManager.getApplicationIcon(app.packageName)
+                                        val sourceWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: 144
+                                        val sourceHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: 144
+                                        val scale = minOf(144f / sourceWidth, 144f / sourceHeight)
+                                        val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
+                                        val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
+                                        drawable.toBitmap(width, height).asImageBitmap()
+                                    }.getOrNull()
                                 }
-                                if (icon != null) {
-                                    Image(bitmap = icon.toBitmap(144).asImageBitmap(),
-                                        contentDescription = null, modifier = Modifier.size(52.dp))
+                                if (iconBitmap != null) {
+                                    Image(bitmap = iconBitmap,
+                                        contentDescription = null, modifier = Modifier.size(52.dp),
+                                        contentScale = ContentScale.Fit)
                                 } else {
                                     Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(52.dp))
                                 }
@@ -1163,7 +1217,7 @@ private fun WhitelistLauncherDialog(onDismiss: () -> Unit) {
             }
             Spacer(Modifier.height(16.dp))
             Text(
-                "仅从本页面启动的白名单应用会被放行。回到洋柿子ToDo后，保护将自动恢复。",
+                "白名单应用在专注期间可正常使用，回到洋柿子ToDo后保护自动恢复。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

@@ -5,8 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.app.usage.UsageEvents
-import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -505,90 +503,13 @@ class FocusTimerService : Service() {
     private fun isOurAppForeground(): Boolean {
         val topPackage = getTopPackageFromUsageStats()
         if (topPackage != null) {
-            return topPackage == packageName || whitelistManager.isActiveWhitelistedApp(topPackage)
+            return topPackage == packageName || whitelistManager.isWhitelisted(topPackage)
         }
         return prefs.getBoolean("activity_visible", false) || whitelistManager.isInWhitelistedLaunchGrace()
     }
 
-    /**
-     * 多方法获取前台应用包名
-     * 方法1: UsageEvents.queryEvents（最准确，需要 PACKAGE_USAGE_STATS 权限）
-     * 方法2: UsageStatsManager.queryUsageStats（按最后使用时间排序）
-     * 方法3: ActivityManager.getRunningTasks（Android 5+ 仅返回自己的应用，作为兜底）
-     */
-    private fun getTopPackageFromUsageStats(): String? {
-        // 方法1: UsageEvents
-        val fromEvents = getTopPackageFromUsageEvents()
-        if (fromEvents != null) return fromEvents
-
-        // 方法2: UsageStats
-        val fromStats = getTopPackageFromUsageStats2()
-        if (fromStats != null) return fromStats
-
-        // 方法3: ActivityManager fallback
-        return getTopPackageFromActivityManager()
-    }
-
-    private fun getTopPackageFromUsageEvents(): String? {
-        return try {
-            val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val end = System.currentTimeMillis()
-            val events = usageStatsManager.queryEvents(end - 4000, end)
-            val event = UsageEvents.Event()
-            var topPackage: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
-                        topPackage = event.packageName
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                        topPackage = event.packageName
-                    }
-                }
-            }
-            topPackage
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getTopPackageFromUsageStats2(): String? {
-        return try {
-            val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val end = System.currentTimeMillis()
-            val stats = usageStatsManager.queryUsageStats(0, end - 20000, end) ?: return null
-            var topPackage: String? = null
-            var lastTimeUsed: Long = 0
-            for (stat in stats) {
-                if (stat.lastTimeUsed > lastTimeUsed) {
-                    topPackage = stat.packageName
-                    lastTimeUsed = stat.lastTimeUsed
-                }
-            }
-            topPackage
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getTopPackageFromActivityManager(): String? {
-        return try {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-            val tasks = am.getRunningTasks(1)
-            if (tasks.isNotEmpty()) {
-                tasks[0].topActivity?.packageName
-            } else {
-                null
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
+    /** All guard layers use the same foreground-package resolution strategy. */
+    private fun getTopPackageFromUsageStats(): String? = ForegroundAppDetector.currentPackage(this)
 
     // ---- Bring App to Front ----
 

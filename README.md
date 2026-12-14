@@ -37,14 +37,14 @@
 ### 🎨 沉浸模式 · 让世界只剩你和这件事
 - 程序化动态壁纸：晨曦森林、深空星云、窗前夜雨、温暖可可，无需下载零体积
 - 自定义壁纸、自定义背景音乐，打造你的专属心流角落
-- 全屏隐藏系统栏，大字时钟 + 环形进度，剩余时间一目了然
+- 全屏隐藏系统栏，竖屏显示大字时钟和进度环，横屏显示双栏时钟
 - **沉浸页白名单入口**：右上角玻璃质感按钮打开应用面板，点击直接进入白名单应用，计时不中断
 - **一言轮转**：沉浸页自动拉取公开一言接口，30 秒淡入淡出轮换并显示出处；断网时使用缓存与本地语句
 
 ### 🎵 环境音 · 在声音里安定下来
-- 合成白噪音实时生成：雨声、海浪、太空氛围……零体积无限循环
+- 实时合成白噪音和棕噪音，支持无限循环
 - 真实录音：咖啡馆清晨、翻动书页、风铃、鸟鸣花园，高保真更自然
-- 可导入本地音频，也支持合成滴答声增强时间感
+- 可导入本地音频，沉浸页短按切换背景音、长按打开声音列表，也支持合成滴答声
 
 ### 🔒 严格模式 · 温柔而坚定的守护者
 - 专注中切出应用会被拉回，配合免打扰、通知拦截，筑起专注结界
@@ -60,7 +60,7 @@
 - 备份格式带版本与结构校验，拒绝空对象、HTML 错误页、损坏或部分缺失数据
 - 日历事件 ID 属于单台设备，不写入备份，跨设备恢复不会误操作目标机上的其他日程
 - 多渠道云端存储自动回退，备份码带来源校验；旧备份码持续兼容
-- 启动时自动检查 GitHub Releases，新版本弹窗提醒，设置页也可手动检查
+- 启动时自动检查 GitHub Releases，新版本弹窗支持下载 APK，设置页可手动检查或直接查看发布页
 
 ---
 
@@ -139,10 +139,10 @@ export KEY_PASSWORD=同上
 - 分支 push、Pull Request 和手动运行只执行 `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`，上传 Debug APK 与验证报告；不会读取发布签名密钥或发布 Release。所有构建使用 JDK 21 和 `./gradlew`。
 - 在 GitHub 配置 `release` Environment，只允许受保护的 `v*` tags，建议启用人工审批。将 `UPLOAD_KEYSTORE_BASE64`、`STORE_PASSWORD`、`KEY_PASSWORD` 放在该 Environment 的 secrets 中；签名 alias 保持现有 `upload`。通过仓库 ruleset 禁止发布 tag 被强推、移动或删除。
 - 发布前由维护者更新 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`：tag 必须严格为 `vMAJOR.MINOR.PATCH`，与 `versionName` 完全一致，不允许前导零、预发布或 build metadata；版本号高于已发布的最高正式版本，且 `versionCode` 严格递增。
-- 完成分支验证与代码审查后，对要发布的提交创建全新的 tag 并推送，例如当前版本为 `1.2.0` 时：
+- 完成分支验证与代码审查后，对要发布的提交创建全新的 tag 并推送，例如准备发布 `1.3.0` 时：
   ```bash
-  git tag v1.2.0
-  git push origin v1.2.0
+  git tag v1.3.0
+  git push origin v1.3.0
   ```
   只有 tag push 会进入发布 job，且必须先通过 Debug 测试、lint 和构建。普通分支或手动运行不会发布。
 - CI 使用上一正式 Release 的 `version-metadata.json` 校验 `versionCode`；历史 Release 没有该附件时，读取其 tag 对应的 `app/build.gradle.kts`。历史信息无法验证时直接失败，不猜测、不跳过；首次正式发布只要求合法的正整数版本码。
@@ -173,7 +173,7 @@ export KEY_PASSWORD=同上
 前往 [**Releases**](https://github.com/zhikanyeye/todowork/releases/latest) 下载最新版
 **YangshiziToDo-vX.Y.Z.apk**。
 
-每次发布新版本后，旧版本应用会在启动时收到更新提醒。当前稳定版本为 **v1.2.0**。
+每次发布新版本后，旧版本应用会在启动时检查更新。发布页标记了当前稳定版本。
 
 ---
 

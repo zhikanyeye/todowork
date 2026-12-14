@@ -1,6 +1,10 @@
 package com.yangshizi.todo
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -259,16 +263,15 @@ class MainActivity : ComponentActivity() {
         val whitelistLaunch = com.yangshizi.todo.service.WhitelistManager.getInstance(this)
             .isInWhitelistedLaunchGrace()
         if (::viewModel.isInitialized && viewModel.isStrictFocusActive() && !whitelistLaunch) {
-            // 延迟 600ms 再确认：若期间回到前台（onResume 会取消本任务），
-            // 音量条/系统弹窗等瞬时 onPause 不再误响警报
-            pendingWarningRunnable?.let { warningHandler.removeCallbacks(it) }
+            // onPause 时目标应用可能尚未进入前台，延迟后再检查白名单和前台状态。
             val generation = warningGeneration
             val check = Runnable {
                 val stillBackground = !getSharedPreferences("pomodoro_settings", android.content.Context.MODE_PRIVATE)
                     .getBoolean("activity_visible", false)
                 val allowedExternal = com.yangshizi.todo.service.WhitelistManager.getInstance(this)
                     .isInWhitelistedLaunchGrace()
-                if (generation == warningGeneration && ::viewModel.isInitialized && viewModel.isStrictFocusActive() && stillBackground && !allowedExternal) {
+                if (generation == warningGeneration && ::viewModel.isInitialized && viewModel.isStrictFocusActive() && stillBackground && !allowedExternal &&
+                    !com.yangshizi.todo.service.ForegroundAppDetector.isAllowedForeground(this@MainActivity, packageName)) {
                     viewModel.playStrictWarningAlarm()
                     val relaunch = android.content.Intent(this, MainActivity::class.java).apply {
                         flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -336,7 +339,17 @@ fun MainAppLayout(viewModel: PomodoroViewModel, returnBufferSeconds: MutableStat
     androidx.compose.runtime.LaunchedEffect(Unit) {
         viewModel.checkForUpdate(manual = false)
     }
-    updateInfo?.let { release ->
+    updateInfo?.takeUnless { isStrictActive }?.let { release ->
+        fun openUpdateLink(url: String) {
+            try {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                viewModel.dismissUpdate()
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(context, "没有可打开更新链接的浏览器", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val apkUrl = release.apkUrl
         AlertDialog(
             onDismissRequest = { viewModel.dismissUpdate() },
             title = { Text("🎉 发现新版本 v${release.versionName}") },
@@ -349,7 +362,7 @@ fun MainAppLayout(viewModel: PomodoroViewModel, returnBufferSeconds: MutableStat
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = release.changelog.ifBlank { "点击「前往更新」查看更新内容" },
+                        text = release.changelog.ifBlank { "可在 GitHub 发布页查看更新内容。" },
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 6,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
@@ -357,17 +370,16 @@ fun MainAppLayout(viewModel: PomodoroViewModel, returnBufferSeconds: MutableStat
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    runCatching {
-                        context.startActivity(
-                            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(release.pageUrl))
-                        )
-                    }
-                    viewModel.dismissUpdate()
-                }) { Text("前往更新") }
+                Button(onClick = { openUpdateLink(apkUrl ?: release.pageUrl) }) {
+                    Text(if (apkUrl != null) "下载 APK" else "打开发布页")
+                }
             },
             dismissButton = {
-                TextButton(onClick = { viewModel.dismissUpdate() }) { Text("忽略") }
+                if (apkUrl != null) {
+                    TextButton(onClick = { openUpdateLink(release.pageUrl) }) { Text("发布页") }
+                } else {
+                    TextButton(onClick = { viewModel.dismissUpdate() }) { Text("稍后") }
+                }
             }
         )
     }
